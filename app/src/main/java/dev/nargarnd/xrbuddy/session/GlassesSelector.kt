@@ -1,0 +1,95 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.hardware.usb.UsbDevice
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.glasses.DisplayOnlyGlasses
+import dev.nargarnd.xrbuddy.glasses.GlassesBatch
+import dev.nargarnd.xrbuddy.glasses.GlassesCapabilities
+import dev.nargarnd.xrbuddy.glasses.GlassesController
+import dev.nargarnd.xrbuddy.glasses.GlassesState
+import dev.nargarnd.xrbuddy.glasses.XrGlasses
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+/**
+ * The [XrGlasses] the app uses: the VITURE controller when the glasses are VITURE (or nothing is
+ * plugged in, so a VITURE pair appearing on USB is handled as before), display-only glasses for any
+ * other glasses display. [GlassesDisplayStore.forceGeneric] makes VITURE glasses display-only too,
+ * to try the generic path on VITURE hardware.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class GlassesSelector(
+    val viture: GlassesController,
+    private val displays: GlassesDisplayMonitor,
+    private val store: GlassesDisplayStore,
+    scope: CoroutineScope,
+    private val log: (String) -> Unit,
+) : XrGlasses {
+
+    private val generic = DisplayOnlyGlasses()
+
+    /** The implementation in use. */
+    val active: StateFlow<XrGlasses> = combine(displays.display, store.forceGeneric, viture.usbPresent) { d, force, usb ->
+        // Without VITURE's SDK in the build, only models XR Buddy's own protocol drives (usb = one of
+        // them is on USB) get VITURE control; other VITURE glasses are display-only (controls greyed).
+        val isViture = d == null || usb || (d.viture && dev.nargarnd.xrbuddy.glasses.GlassesBridge.available)
+        if (d != null) generic.update(d.productName.ifEmpty { d.name }, d.width, store.wideIsSbs(d.key, d.model?.wideIsSbs ?: true))
+        if (isViture && !force) viture else generic
+    }.stateIn(scope, SharingStarted.Eagerly, viture)
+
+    init {
+        scope.launch {
+            var last: XrGlasses = viture
+            active.collect { g ->
+                if (g !== last) log(if (g === viture) "Glasses: VITURE (${viture.link.kind} control)" else "Glasses: display-only")
+                last = g
+            }
+        }
+    }
+
+    private val current get() = active.value
+
+    override val state: StateFlow<GlassesState> = active.flatMapLatest { it.state }.stateIn(scope, SharingStarted.Eagerly, viture.state.value)
+    override val capabilities: StateFlow<GlassesCapabilities> =
+        active.flatMapLatest { it.capabilities }.stateIn(scope, SharingStarted.Eagerly, viture.capabilities.value)
+    override val usbPresent: StateFlow<Boolean> = active.flatMapLatest { it.usbPresent }.stateIn(scope, SharingStarted.Eagerly, viture.usbPresent.value)
+
+    override val currentCanvas: Canvas? get() = current.currentCanvas
+
+    // Session preferences belong to the VITURE controller (they persist across plugs); display-only
+    // glasses ignore them anyway.
+    override var autoConnect: Boolean
+        get() = current.autoConnect
+        set(value) { current.autoConnect = value }
+    override var releaseWhenIdle: Boolean
+        get() = viture.releaseWhenIdle
+        set(value) { viture.releaseWhenIdle = value }
+    override var preferredDisplayMode: Int
+        get() = viture.preferredDisplayMode
+        set(value) { viture.preferredDisplayMode = value }
+    override var onPreferredDisplayModeChanged: ((Int) -> Unit)?
+        get() = viture.onPreferredDisplayModeChanged
+        set(value) { viture.onPreferredDisplayModeChanged = value }
+
+    override fun findGlasses(): UsbDevice? = current.findGlasses()
+    override fun connect() = current.connect()
+    // Only VITURE glasses take a refresh rate from the app; the session keeps the preference.
+    override fun setPrefer120Hz(on: Boolean) { if (current === viture) viture.setPrefer120Hz(on) }
+    override fun setCanvas(canvas: Canvas) = current.setCanvas(canvas)
+    override fun applyStandardMode(dof: Int) = current.applyStandardMode(dof)
+    override fun setDof(dof: Int) = current.setDof(dof)
+    override fun recenter() = current.recenter()
+    override fun setBrightness(level: Int) = current.setBrightness(level)
+    override fun setVolume(level: Int) = current.setVolume(level)
+    override fun setFilmSteps(steps: Int) = current.setFilmSteps(steps)
+    override fun setDisplaySize(size: Int) = current.setDisplaySize(size)
+    override fun setDisplayDistance(d: Int) = current.setDisplayDistance(d)
+    override fun setSideMode(on: Boolean) = current.setSideMode(on)
+    override fun applyBatch(b: GlassesBatch) = current.applyBatch(b)
+}

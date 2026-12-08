@@ -1,0 +1,459 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.Manifest
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.ui.graphics.toArgb
+import dev.nargarnd.xrbuddy.glasses.GlassesBridge
+import dev.nargarnd.xrbuddy.glasses.UvcCapture
+import dev.nargarnd.xrbuddy.glasses.Viture
+import dev.nargarnd.xrbuddy.shell.ShellClient
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Pass-through camera peek (prototype): the Beast's front camera, a separate UVC device
+ * (0C45:6368, 1080p30 MJPEG), captured by [UvcCapture] (or by libglasses' xr_camera_provider when
+ * a build that has the SDK is told to, see [source]) and shown in overlay windows on the glasses
+ * display, over whatever is there. It opens as a small window in the bottom right corner, so the
+ * desktop stays visible; [advance] (the camera tile on the phone, or a tap on the picture where the
+ * pointer can reach it) steps small window, full view, off. In the 3D SBS canvas each eye gets the
+ * same picture.
+ *
+ * Android only grants USB access to a video-class device to apps holding CAMERA; the shell service
+ * grants that, then the usual USB permission dialog asks once on the phone.
+ */
+class CameraPeek(
+    private val context: Context,
+    private val shell: ShellClient,
+    private val log: (String) -> Unit,
+) {
+    private val usb = context.getSystemService(UsbManager::class.java)
+    private val main = Handler(Looper.getMainLooper())
+    // One 1080p JPEG takes longer than a frame interval to decode, so two decoders take turns; a
+    // frame that finds both busy is dropped. Frames can land out of order by one, which is harmless.
+    private val decoders = List(2) { i -> Handler(HandlerThread("camera-decode-$i").apply { start() }.looper) }
+    private val busy = List(2) { AtomicBoolean(false) }
+    private val shownSequence = java.util.concurrent.atomic.AtomicLong(0)
+
+    private val _on = MutableStateFlow(false)
+    /** True from [start] until [stop], including while waiting for permission. */
+    val on: StateFlow<Boolean> = _on
+
+    private val _size = MutableStateFlow(PeekLayout.Size.Small)
+    /** How the picture is shown while [on]. */
+    val size: StateFlow<PeekLayout.Size> = _size
+
+    private val _waiting = MutableStateFlow(false)
+    /** [on], but nothing on the glasses yet: the USB permission dialog is waiting on the phone. */
+    val waiting: StateFlow<Boolean> = _waiting
+
+    /**
+     * Main thread, after the camera's windows were added or replaced. Overlay windows stack in
+     * creation order, so the session puts the cursor back on top: it has to be seen over the small
+     * window to tap it.
+     */
+    var onWindows: (() -> Unit)? = null
+
+    private var displayId = -1
+    /** The display is two eyes side by side (the 3D SBS canvas): every eye gets the picture. */
+    private var stereo = false
+    /** Width in pixels one eye's picture is drawn at; the decoders pick their size from it. */
+    @Volatile private var drawnWidth = 0
+    private var connection: UsbDeviceConnection? = null
+    private var overlay: PeekOverlay? = null
+    private var permissionReceiver: BroadcastReceiver? = null
+    private var device: UsbDevice? = null
+    private var retries = 0
+    private val watchdog = Runnable { onSilent() }
+
+    private val framesShown = java.util.concurrent.atomic.AtomicInteger(0)
+    private val framesIn = java.util.concurrent.atomic.AtomicInteger(0)
+    private val framesBad = java.util.concurrent.atomic.AtomicInteger(0)
+    private val checkMs = java.util.concurrent.atomic.AtomicLong(0)
+    private val decodeMs = java.util.concurrent.atomic.AtomicLong(0)
+    /** Debug (diag camera:dump): raw frames still to write to files/camdump. */
+    @Volatile var dumpLeft = 0
+    @Volatile private var decodedSince = SystemClock.uptimeMillis()
+
+    /**
+     * Main thread. The one camera control: off, small window, full view, off again. [stereo] says
+     * the display is two eyes side by side (the 3D SBS canvas).
+     */
+    fun advance(displayId: Int, stereo: Boolean) {
+        when {
+            !_on.value -> start(displayId, stereo)
+            // Nothing on the glasses yet (the USB permission dialog is up): a second tap cancels.
+            overlay == null -> stop()
+            _size.value == PeekLayout.Size.Small -> { setStereo(stereo); show(PeekLayout.Size.Full) }
+            else -> stop()
+        }
+    }
+
+    /** Main thread. Switches between the small window and the full view while the camera is on. */
+    fun show(size: PeekLayout.Size) {
+        if (!_on.value || _size.value == size) return
+        _size.value = size
+        // Still waiting for permission: the size is remembered and the windows come with the stream.
+        if (overlay != null && layOut()) log("Camera: ${if (size == PeekLayout.Size.Full) "full view" else "small window"}")
+    }
+
+    /**
+     * Main thread. The glasses changed between one view and two eyes while the camera is on: a
+     * switch between the UltraWide and 3D SBS canvases keeps the display, so nothing restarts it.
+     */
+    fun setStereo(stereo: Boolean) {
+        if (this.stereo == stereo) return
+        this.stereo = stereo
+        if (_on.value && overlay != null) layOut()
+    }
+
+    /** Puts up the windows for the current size and canvas. False, with the camera off, if Android refuses them. */
+    private fun layOut(): Boolean {
+        val o = overlay ?: return false
+        drawnWidth = runCatching { o.show(_size.value, stereo) }.getOrElse {
+            log("Camera: cannot show its window on display $displayId ($it)")
+            stop()
+            return false
+        }
+        onWindows?.invoke()
+        return true
+    }
+
+    /**
+     * Main thread. Shows the camera on [displayId] (the physical glasses display) in [size]; a
+     * camera that is already on only changes its size.
+     */
+    fun start(displayId: Int, stereo: Boolean, size: PeekLayout.Size = PeekLayout.Size.Small) {
+        if (_on.value) { setStereo(stereo); show(size); return }
+        if (!android.provider.Settings.canDrawOverlays(context)) { log("Camera: no 'display over other apps' permission"); return }
+        val device = usb.deviceList.values.firstOrNull { isCamera(it) }
+        if (device == null) { log("Camera: no VITURE camera on USB"); return }
+        this.displayId = displayId
+        this.stereo = stereo
+        _size.value = size
+        _on.value = true
+        _waiting.value = true
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            val s = shell.service
+            if (s == null) { log("Camera: CAMERA permission missing and no shell service to grant it"); stop(); return }
+            s.exec("pm grant ${context.packageName} ${Manifest.permission.CAMERA}")
+            if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                log("Camera: could not grant CAMERA"); stop(); return
+            }
+        }
+        if (usb.hasPermission(device)) open(device) else requestPermission(device)
+    }
+
+    /** Main thread. */
+    fun stop() {
+        if (!_on.value) return
+        _on.value = false
+        _waiting.value = false
+        main.removeCallbacks(watchdog)
+        permissionReceiver?.let { runCatching { context.unregisterReceiver(it) } }
+        permissionReceiver = null
+        closeStream()
+        overlay?.hide()
+        overlay = null
+        device = null
+        log("Camera: off")
+    }
+
+    /** XR Buddy's own UVC capture: what every build uses unless the SDK's camera is chosen (diag camera:sdk). */
+    private var uvc: UvcCapture? = null
+
+    /**
+     * "auto" and "uvc" (XR Buddy's own capture) or "sdk" (libglasses' camera, in builds that have
+     * it); the next start uses it. The SDK's camera is opt-in: it crashed once inside
+     * `xr_camera_provider_start` and took the app down, and delivers no more frames than ours.
+     */
+    @Volatile var source: String = "auto"
+
+    private fun useSdk() = GlassesBridge.available && source == "sdk"
+
+    private fun isCamera(d: UsbDevice) =
+        if (GlassesBridge.available) GlassesBridge.isCamera(d.vendorId, d.productId)
+        else d.vendorId == Viture.CAMERA_VID && d.productId == Viture.BEAST_CAMERA_PID
+
+    private fun requestPermission(device: UsbDevice) {
+        log("Camera: asking for USB permission (accept the dialog on the phone)")
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                runCatching { context.unregisterReceiver(this) }
+                permissionReceiver = null
+                if (!_on.value) return
+                if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) open(device)
+                else { log("Camera: USB permission denied"); stop() }
+            }
+        }
+        permissionReceiver = receiver
+        context.registerReceiver(receiver, IntentFilter(ACTION_PERMISSION), Context.RECEIVER_NOT_EXPORTED)
+        val pi = PendingIntent.getBroadcast(
+            context, 1, Intent(ACTION_PERMISSION).setPackage(context.packageName),
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        usb.requestPermission(device, pi)
+    }
+
+    private fun open(device: UsbDevice) {
+        val display = context.getSystemService(DisplayManager::class.java).getDisplay(displayId)
+        if (display == null) { log("Camera: display $displayId is gone"); stop(); return }
+        this.device = device
+        retries = 0
+        overlay = runCatching { PeekOverlay(context, display) { advance(displayId, stereo) } }.getOrElse {
+            log("Camera: cannot open a window on display $displayId ($it)")
+            stop()
+            return
+        }
+        if (!layOut()) return
+        _waiting.value = false
+        if (openStream(device)) {
+            log("Camera: streaming on display $displayId (${if (useSdk()) "SDK" else "UVC"} capture, " +
+                "${if (_size.value == PeekLayout.Size.Full) "full view" else "small window"}${if (stereo) " in each eye" else ""})")
+        }
+    }
+
+    private fun openStream(device: UsbDevice): Boolean {
+        val conn = usb.openDevice(device)
+        if (conn == null) { log("Camera: openDevice failed"); stop(); return false }
+        connection = conn
+        framesShown.set(0)
+        framesIn.set(0)
+        framesBad.set(0)
+        shownSequence.set(0)
+        decodedSince = SystemClock.uptimeMillis()
+        val rc = if (useSdk()) {
+            GlassesBridge.cameraListener = ::onFrame
+            GlassesBridge.cameraStart(device.vendorId, device.productId, conn.fileDescriptor)
+        } else {
+            UvcCapture(log).also { uvc = it; it.onFrame = ::onFrame }.start(device, conn)
+        }
+        if (rc != 0) { log("Camera: start failed ($rc, ${if (useSdk()) "sdk" else "uvc"})"); stop(); return false }
+        main.postDelayed(watchdog, SILENCE_MS)
+        return true
+    }
+
+    private fun closeStream() {
+        uvc?.let { it.onFrame = null; it.stop() }
+        uvc = null
+        if (GlassesBridge.available) {
+            GlassesBridge.cameraListener = null
+            GlassesBridge.cameraStop()
+        }
+        connection?.close()
+        connection = null
+    }
+
+    /**
+     * Main thread, [SILENCE_MS] after starting with no frame yet. Right after a previous close the
+     * camera re-enumerates on USB and a stream started then can stay silent; restarting fixes it.
+     */
+    private fun onSilent() {
+        if (!_on.value || framesIn.get() > 0) return
+        val d = device ?: return
+        if (retries >= MAX_RETRIES) { log("Camera: no frames from the camera"); return }
+        retries++
+        log("Camera: no frames yet; restarting the stream")
+        closeStream()
+        // The device object may be stale after a re-enumeration.
+        val fresh = usb.deviceList.values.firstOrNull { it.vendorId == d.vendorId && it.productId == d.productId } ?: d
+        device = fresh
+        openStream(fresh)
+    }
+
+    /** Capture thread: hand the JPEG to an idle decoder, or drop it. */
+    private fun onFrame(jpeg: ByteArray, width: Int, height: Int, timestamp: Long) {
+        framesIn.incrementAndGet()
+        if (dumpLeft > 0) {
+            val n = dumpLeft--
+            runCatching { java.io.File(context.filesDir, "camdump").apply { mkdirs() }.resolve("f%03d_%s.jpg".format(40 - n, if (JpegCheck.isIntact(jpeg)) "ok" else "bad")).writeBytes(jpeg) }
+        }
+        if (!isWholeJpeg(jpeg)) { framesBad.incrementAndGet(); return }
+        val i = busy.indexOfFirst { it.compareAndSet(false, true) }
+        if (i < 0) return
+        decoders[i].post {
+            try {
+                decode(jpeg, width, timestamp)
+            } finally {
+                busy[i].set(false)
+            }
+        }
+    }
+
+    private fun decode(jpeg: ByteArray, jpegWidth: Int, timestamp: Long) {
+        // Lost USB packets leave frames a few hundred bytes short that every decoder still accepts,
+        // drawing the rest of the picture shifted and tinted: those flash on screen. JpegCheck walks
+        // the Huffman data to catch them; ImageDecoder's partial-image report catches the rest.
+        val t0 = SystemClock.uptimeMillis()
+        val intact = JpegCheck.isIntact(jpeg)
+        checkMs.addAndGet(SystemClock.uptimeMillis() - t0)
+        if (!intact) { framesBad.incrementAndGet(); return }
+        // Only as large as it is drawn: half size (960x540) for the small window, all of the
+        // 1080p for the full view, where one eye is 1920 pixels wide.
+        val sample = PeekLayout.sampleSize(jpegWidth, drawnWidth)
+        val t1 = SystemClock.uptimeMillis()
+        val bmp = runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(jpeg))) { d, _, _ ->
+                d.setTargetSampleSize(sample)
+                d.setOnPartialImageListener { false }
+            }
+        }.getOrElse { framesBad.incrementAndGet(); return }
+        decodeMs.addAndGet(SystemClock.uptimeMillis() - t1)
+        // Never step back to an older frame than the one shown.
+        if (shownSequence.getAndUpdate { maxOf(it, timestamp) } > timestamp) { bmp.recycle(); return }
+        // Read before the hand-over: the overlay recycles a bitmap as soon as a newer one replaces it.
+        val w = bmp.width
+        val h = bmp.height
+        main.post { overlay?.setBitmap(bmp) ?: bmp.recycle() }
+        val n = framesShown.incrementAndGet()
+        val now = SystemClock.uptimeMillis()
+        if (now - decodedSince >= 5_000) {
+            val secs = (now - decodedSince) / 1000f
+            log("Camera: %.0f fps from the camera, %d bad, %.0f shown (%dx%d), check %d ms, decode %d ms".format(
+                framesIn.getAndSet(0) / secs, framesBad.getAndSet(0), n / secs, w, h,
+                checkMs.getAndSet(0) / maxOf(1, n), decodeMs.getAndSet(0) / maxOf(1, n),
+            ))
+            framesShown.set(0)
+            decodedSince = now
+        }
+    }
+
+    /**
+     * The camera's overlay windows on the glasses display: for the small view one window per eye
+     * ([PeekLayout.small]), for the full view one window over the whole display that draws every
+     * eye. Touchable on purpose: Android caps non-touchable overlays at 80 % opacity (untrusted-touch
+     * rules), and a tap is the next step of small window, full view, off.
+     */
+    private class PeekOverlay(context: Context, display: android.view.Display, private val onTap: () -> Unit) {
+        private val windowContext = context.createDisplayContext(display)
+            .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        private val wm = windowContext.getSystemService(WindowManager::class.java)
+        private val views = ArrayList<PeekView>()
+        private var bitmap: Bitmap? = null
+
+        /**
+         * Replaces the windows with those of [size], for one view or two eyes ([stereo]). Returns the
+         * width one eye's picture is drawn at. Throws what WindowManager throws (the display just
+         * went, the overlay permission was taken away); windows already added stay for [hide].
+         */
+        fun show(size: PeekLayout.Size, stereo: Boolean): Int {
+            removeWindows()
+            val bounds = wm.maximumWindowMetrics.bounds
+            when (size) {
+                PeekLayout.Size.Full -> add(PeekView(windowContext, PeekLayout.eyes(stereo), framed = false), null)
+                PeekLayout.Size.Small -> PeekLayout.small(bounds.width(), bounds.height(), stereo).forEach { add(PeekView(windowContext, 1, framed = true), it) }
+            }
+            return PeekLayout.drawnWidth(size, bounds.width(), bounds.height(), stereo)
+        }
+
+        /** [box] in display pixels, or null for the whole display. */
+        private fun add(view: PeekView, box: PeekLayout.Box?) {
+            view.bitmap = bitmap
+            view.setOnClickListener { onTap() }
+            val params = WindowManager.LayoutParams(
+                box?.width ?: WindowManager.LayoutParams.MATCH_PARENT,
+                box?.height ?: WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.OPAQUE,
+            ).apply {
+                title = "XR Buddy camera"
+                fitInsetsTypes = 0
+                // LEFT, not START: the boxes are absolute display pixels, whatever the layout direction.
+                if (box != null) { gravity = Gravity.TOP or Gravity.LEFT; x = box.left; y = box.top }
+            }
+            wm.addView(view, params)
+            views += view
+        }
+
+        /** Main thread. The newest frame, for every window; the one it replaces is freed at once. */
+        fun setBitmap(b: Bitmap) {
+            val old = bitmap
+            bitmap = b
+            views.forEach { it.bitmap = b }
+            // 30 frames a second of up to 8 MB each: too much to leave to the garbage collector.
+            if (old !== b) old?.recycle()
+        }
+
+        private fun removeWindows() {
+            views.forEach { v -> runCatching { wm.removeViewImmediate(v) } }
+            views.clear()
+        }
+
+        fun hide() {
+            removeWindows()
+            bitmap?.recycle()
+            bitmap = null
+        }
+    }
+
+    /** Draws the newest frame letterboxed, once per eye; [framed] adds a thin border (the small window). */
+    private class PeekView(context: Context, private val eyes: Int, private val framed: Boolean) : View(context) {
+        var bitmap: Bitmap? = null
+            set(value) { field = value; invalidate() }
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        private val border = Paint().apply { style = Paint.Style.STROKE; strokeWidth = BORDER_PX; color = Xr.Border.toArgb() }
+        private val dst = Rect()
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawColor(Color.BLACK)
+            val b = bitmap?.takeUnless { it.isRecycled }
+            if (b != null) {
+                val eyeW = width / eyes
+                val scale = minOf(eyeW.toFloat() / b.width, height.toFloat() / b.height)
+                val w = (b.width * scale).toInt()
+                val h = (b.height * scale).toInt()
+                for (e in 0 until eyes) {
+                    val left = e * eyeW + (eyeW - w) / 2
+                    dst.set(left, (height - h) / 2, left + w, (height + h) / 2)
+                    canvas.drawBitmap(b, null, dst, paint)
+                }
+            }
+            if (framed) canvas.drawRect(BORDER_PX / 2, BORDER_PX / 2, width - BORDER_PX / 2, height - BORDER_PX / 2, border)
+        }
+    }
+
+    private companion object {
+        /** Starts with SOI (FF D8) and ends with EOI (FF D9), allowing a few bytes of padding after it. */
+        fun isWholeJpeg(b: ByteArray): Boolean {
+            if (b.size < 4 || b[0] != 0xFF.toByte() || b[1] != 0xD8.toByte()) return false
+            for (i in b.size - 2 downTo maxOf(2, b.size - 64)) {
+                if (b[i] == 0xFF.toByte() && b[i + 1] == 0xD9.toByte()) return true
+            }
+            return false
+        }
+
+        const val ACTION_PERMISSION = "dev.nargarnd.xrbuddy.CAMERA_USB_PERMISSION"
+        const val SILENCE_MS = 3_000L
+        const val MAX_RETRIES = 3
+        /** Border of the small window, in pixels: enough to tell it from the desktop behind it. */
+        const val BORDER_PX = 2f
+    }
+}

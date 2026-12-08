@@ -1,0 +1,53 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.content.ComponentName
+import dev.nargarnd.xrbuddy.shell.IShellService
+
+/** Tasks currently hosted on a display, parsed from `am stack list` (format verified on HyperOS 3). */
+object TaskLister {
+
+    data class RunningTask(
+        val taskId: Int,
+        val component: ComponentName,
+        val displayId: Int,
+        val visible: Boolean,
+    ) {
+        val packageName: String get() = component.packageName
+    }
+
+    private val rootTask = Regex("""RootTask id=(\d+) .*?displayId=(\d+)""")
+    private val task = Regex("""^\s+taskId=(\d+): (\S+)/(\S+) bounds=\S+ userId=\d+ visible=(true|false)""")
+
+    /**
+     * Returns the top task of every root task on [displayId], most recent first, excluding
+     * [excludePackages] (our own launcher, system recents, "unknown" placeholders).
+     */
+    fun runningOnDisplay(shell: IShellService, displayId: Int, excludePackages: Set<String>): List<RunningTask> {
+        val out = shell.exec("am stack list")
+        val result = mutableListOf<RunningTask>()
+        var currentDisplay = -1
+        var sawTaskInRoot = false
+        for (line in out.lineSequence()) {
+            val root = rootTask.find(line)
+            if (root != null) {
+                currentDisplay = root.groupValues[2].toInt()
+                sawTaskInRoot = false
+                continue
+            }
+            if (currentDisplay != displayId || sawTaskInRoot) continue
+            val m = task.find(line) ?: continue
+            sawTaskInRoot = true // only the first (top) task of each root task
+            val pkg = m.groupValues[2]
+            if (pkg == "unknown" || pkg in excludePackages) continue
+            var cls = m.groupValues[3]
+            if (cls.startsWith(".")) cls = pkg + cls
+            result += RunningTask(
+                taskId = m.groupValues[1].toInt(),
+                component = ComponentName(pkg, cls),
+                displayId = currentDisplay,
+                visible = m.groupValues[4].toBoolean(),
+            )
+        }
+        return result.distinctBy { it.packageName }
+    }
+}

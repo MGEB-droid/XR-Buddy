@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Regression smoke test on the reference devices (VITURE Beast on a phone over adb), driven by the
+# debug build's diag broadcasts. Run after every change to the glasses / phone layers:
+#
+#   ANDROID_SERIAL=<serial> tools/regression/smoke.sh
+#
+# Needs: glasses plugged in, Shizuku running, a debug build installed, the test clip
+# files/test/mono.mp4 in the app's private storage. It switches display modes and turns the
+# camera on and off; it leaves the session in the Standard mode. It changes no glasses settings
+# (brightness, dimming, head tracking...), it only reads them.
+#
+# The debug build has its own id and installs next to the release; with the release running too,
+# the debug build takes the glasses from it when the test starts a session. XRBUDDY_PKG names
+# another build to test.
+set -u
+export MSYS_NO_PATHCONV=1
+PASS=0; FAIL=0
+PKG=${XRBUDDY_PKG:-dev.nargarnd.xrbuddy.debug}
+
+send() { adb shell am broadcast -a dev.nargarnd.xrbuddy.DIAG -n "$PKG/dev.nargarnd.xrbuddy.session.DiagReceiver" --es check "'$1'" < /dev/null > /dev/null; }
+# Both builds log under the tag XrBuddy: only this build's process counts.
+logs() {
+  local pid; pid=$(adb shell pidof "$PKG" < /dev/null | tr -d '\r')
+  [ -n "$pid" ] || return 0
+  adb logcat -d --pid="$pid" -s XrBuddy:I < /dev/null | cut -c32- | tr -d '\r'
+}
+
+# expect <name> <seconds> <regex>: waits for a matching log line since the last `adb logcat -c`.
+expect() {
+  local name=$1 secs=$2 re=$3 i
+  for ((i = 0; i < secs * 2; i++)); do
+    if logs | grep -qE "$re"; then echo "PASS  $name"; PASS=$((PASS + 1)); return 0; fi
+    ((i % 20 == 19)) && adb shell input keyevent KEYCODE_WAKEUP < /dev/null
+    sleep 0.5
+  done
+  echo "FAIL  $name   (no log matching: $re)"; FAIL=$((FAIL + 1)); return 1
+}
+
+# Every step wakes the phone first: `svc power stayon` only holds while it charges, and a phone
+# that dims mid-run turns the glasses display off with it.
+step() { adb shell input keyevent KEYCODE_WAKEUP < /dev/null; adb logcat -c < /dev/null; send "$1"; }
+
+adb shell input keyevent KEYCODE_WAKEUP < /dev/null
+adb shell svc power stayon true < /dev/null
+
+step state
+if ! logs | grep -q "session state = Active"; then
+  step connect; sleep 6; step start
+fi
+for _ in 1 2 3 4 5 6 7 8 9; do step state; sleep 1; logs | grep -q "session state = Active" && break; sleep 4; done
+                                expect "session active"         5 "session state = Active"
+# The mode the session is in, read now: every step clears the log, so after `info` it is gone.
+mode=$(logs | grep -oE "display mode = [A-Za-z0-9]+" | tail -1 | cut -d' ' -f4)
+step info;                      expect "glasses info"          15 "Glasses info: .* fw="
+
+# Every display mode once, ending in Standard; a mode the session is already in logs nothing.
+[ "$mode" = Hud ] && { step show:standard; expect "Standard (from HUD)" 40 "Session active on display [0-9]+( \(work display on display [0-9]+\))?$"; }
+step show:hud;                  expect "HUD"                   40 "Session active on display [0-9]+ \(HUD on display"
+step show:wide;                 expect "Wide (3840x1200)"      40 "Glasses display: .*3840x1200"
+                                expect "  session restarted"   40 "Session active on display [0-9]+( \(work display on display [0-9]+\))?$"
+step show:desktop3d;            expect "3D desktop"            40 "Session active on display [0-9]+ \(3D desktop on display"
+step show:game3d;               expect "3D Game"               40 "3D Game: apps on display"
+step show:standard;             expect "Standard"              40 "Session active on display [0-9]+( \(work display on display [0-9]+\))?$"
+
+step "sbs:preview:/data/user/0/$PKG/files/test/mono.mp4"
+                                expect "SBS player"            20 "SBS: video "
+send sbs:stop; sleep 3
+
+# After an install Android asks again for USB access to the camera: accept it on the phone.
+step camera:on;                 sleep 3
+logs | grep -q "asking for USB permission" && echo "      (accept the camera's USB permission dialog on the phone)"
+                                expect "camera peek"           60 "Camera: streaming on display"
+send camera:off; sleep 2
+
+step state;                     expect "session still active"  10 "session state = Active"
+
+adb shell svc power stayon false < /dev/null
+echo
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

@@ -1,0 +1,96 @@
+# Checks that every issue fills one of the templates in .github/ISSUE_TEMPLATE. Issue forms only
+# apply in the web UI; issues opened with `gh issue create` or the API skip them, so this runs on
+# every new or edited issue. An issue that lacks a required section gets the `needs-details` label
+# and one comment listing what is missing; both go once the issue is fixed.
+#
+# A section is a `### <field label>` heading (what the forms write) followed by some text.
+# REQUIRED must match the required field labels of the forms: rename a label in both places.
+name: Issue check
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    if: ${{ !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const REQUIRED = {
+              'Bug report': ['What happened', 'Steps to reproduce', 'Expected', 'Phone', 'Glasses', 'XR Buddy version', 'Display mode', 'How often'],
+              'Feature request': ['Problem', 'Proposal', 'Done when'],
+              'Task': ['Context', 'What to do', 'Done when', 'Hardware needed'],
+              'Device report': ['Device report', 'What works', "What doesn't"],
+            };
+            const LABEL = 'needs-details';
+            const MARKER = '<!-- issue-check -->';
+            const norm = s => s.toLowerCase().replace(/[’']/g, "'").replace(/[^a-z0-9' ]/g, '').trim();
+
+            // Sections: "## Heading" or "### Heading", then everything up to the next such heading.
+            const sections = {};
+            let current = null;
+            for (const line of (context.payload.issue.body || '').split(/\r?\n/)) {
+              const h = line.match(/^#{2,3}\s+(.+?)\s*#*\s*$/);
+              if (h) { current = norm(h[1]); sections[current] = ''; continue; }
+              if (current !== null) sections[current] += line + '\n';
+            }
+            const filled = name => {
+              const text = (sections[norm(name)] ?? '').replace(/<!--[\s\S]*?-->/g, '').trim();
+              return text !== '' && text !== '_No response_';
+            };
+
+            // The template the issue comes closest to, and what it still lacks.
+            let best = null;
+            for (const [template, fields] of Object.entries(REQUIRED)) {
+              const missing = fields.filter(f => !filled(f));
+              const score = (fields.length - missing.length) / fields.length;
+              if (!best || score > best.score) best = { template, missing, score };
+            }
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.issue.number;
+            const labels = context.payload.issue.labels.map(l => l.name);
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const mine = comments.find(c => c.body.includes(MARKER));
+
+            if (best.missing.length === 0) {
+              if (labels.includes(LABEL)) await github.rest.issues.removeLabel({ owner, repo, issue_number, name: LABEL });
+              if (mine) await github.rest.issues.deleteComment({ owner, repo, comment_id: mine.id });
+              core.info(`Complete: ${best.template}`);
+              return;
+            }
+
+            // No section at all: the template isn't known, so list them all.
+            const intro = best.score === 0
+              ? 'This issue doesn\'t follow a template. Please pick the one that fits and add its sections:\n\n' +
+                Object.entries(REQUIRED).map(([t, fs]) => `- **${t}**: ${fs.join(', ')}`).join('\n')
+              : `This issue doesn't fill a template yet. It is closest to **${best.template}**, which still needs:\n\n` +
+                best.missing.map(f => `- ${f}`).join('\n');
+            const skeleton = REQUIRED[best.score === 0 ? 'Task' : best.template].map(f => `### ${f}\n\n…`).join('\n\n');
+            const body = `${MARKER}
+            ${intro}
+
+            Please edit the issue and add the sections. From the command line, write each one as a heading followed by its text, for example:
+
+            \`\`\`markdown
+            ${skeleton}
+            \`\`\`
+
+            The templates and what goes in each section: [.github/ISSUE_TEMPLATE](https://github.com/${owner}/${repo}/tree/main/.github/ISSUE_TEMPLATE). This comment and the \`${LABEL}\` label go away once the sections are there.`
+              .replace(/^ {12}/gm, '');
+
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: LABEL });
+            } catch {
+              await github.rest.issues.createLabel({ owner, repo, name: LABEL, color: 'd93f0b', description: "The issue lacks a template's required sections" });
+            }
+            if (!labels.includes(LABEL)) await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [LABEL] });
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            core.info(`Missing for ${best.template}: ${best.missing.join(', ')}`);

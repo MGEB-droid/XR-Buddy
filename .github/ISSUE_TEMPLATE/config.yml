@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting
+    url: https://github.com/Nargarnd/XR-Buddy/blob/main/docs/TROUBLESHOOTING.md
+    about: Common problems and how to fix them, before you open an issue.
+  - name: Supported devices
+    url: https://github.com/Nargarnd/XR-Buddy/blob/main/docs/SUPPORTED-DEVICES.md
+    about: What is expected to work on which phone and glasses.

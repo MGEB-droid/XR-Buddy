@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Artemis' manifest (third_party/artemis/app/src/main/AndroidManifest.xml) trimmed for XR Buddy:
+    no launcher, TV or .art file entries, no Application class (XrBuddyApp loads the profiles),
+    no second accessibility service, and every screen in one task of its own so it opens and
+    stays on the glasses display. Keep in step with the original when updating the fork.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <!-- Moonlight talks plain HTTP to the host on the LAN (pairing, app list). -->
+    <application android:networkSecurityConfig="@xml/network_security_config">
+
+        <provider
+            android:name=".PosterContentProvider"
+            android:authorities="poster.${applicationId}"
+            android:exported="false" />
+        <receiver android:name=".StartExternalDisplayControlReceiver" />
+
+        <activity
+            android:name=".PcView"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:theme="@style/AppTheme"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density" />
+        <activity
+            android:name=".ShortcutTrampoline"
+            android:noHistory="true"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:theme="@style/AppTheme"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density" />
+        <activity
+            android:name=".AppView"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:theme="@style/AppTheme"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density" />
+        <activity
+            android:name=".ProfilesActivity"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:theme="@style/SettingsTheme" />
+        <activity
+            android:name=".EditProfileActivity"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:label="@string/title_edit_profile"
+            android:theme="@style/SettingsTheme" />
+        <activity
+            android:name=".utils.ExternalDisplayControlActivity"
+            android:exported="false"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/ExternalDisplayControllerTheme" />
+        <activity
+            android:name=".preferences.StreamSettings"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:label="Streaming Settings"
+            android:theme="@style/SettingsTheme" />
+        <!-- art:// pairing links (Apollo OTP / deep links) stay handled. -->
+        <activity
+            android:name=".preferences.AddComputerManually"
+            android:exported="true"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="stateVisible"
+            android:theme="@style/AppTheme"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:label="Add Computer Manually">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="art" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".Game"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density"
+            android:noHistory="true"
+            android:resizeableActivity="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:excludeFromRecents="true"
+            android:theme="@style/StreamTheme"
+            android:enableOnBackInvokedCallback="false"
+            android:preferMinimalPostProcessing="true">
+            <meta-data android:name="com.nvidia.immediateInput" android:value="true" />
+            <meta-data android:name="com.nvidia.rawCursorInput" android:value="true" />
+        </activity>
+
+        <service
+            android:name=".discovery.DiscoveryService"
+            android:label="mDNS PC Auto-Discovery Service" />
+        <service
+            android:name=".computers.ComputerManagerService"
+            android:label="Computer Management Service" />
+        <service
+            android:name=".binding.input.driver.UsbDriverService"
+            android:label="Usb Driver Service" />
+
+        <activity
+            android:name=".HelpActivity"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:theme="@style/AppTheme"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density" />
+        <activity
+            android:name=".DebugInfoActivity"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:theme="@style/AppTheme"
+            android:launchMode="singleTask" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/provider_file_paths" />
+        </provider>
+    </application>
+</manifest>

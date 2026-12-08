@@ -1,0 +1,406 @@
+package dev.nargarnd.xrbuddy.ui.theme
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+
+/** Palette of the "Calm cockpit" design (docs/design/Main.dc.html and siblings). */
+object Xr {
+    val Bg = Color(0xFF0B0F14)
+    val BgDeep = Color(0xFF07090C)
+    val Surface = Color(0xFF111820)
+    val SurfaceHi = Color(0xFF16202B)
+    val Line = Color(0xFF1F2B38)
+    val Border = Color(0xFF2A3A4C)
+    val Accent = Color(0xFF7CC7FF)
+    val AccentSoft = Color(0x297CC7FF)
+    val OnAccent = Color(0xFF06131F)
+    val Text = Color(0xFFE6EDF3)
+    val TextMuted = Color(0xFFB3BEC9)
+    val TextDim = Color(0xFF8A97A6)
+    val TextFaint = Color(0xFF55636F)
+    val Good = Color(0xFF6FD3A3)
+    val Warn = Color(0xFFE0B45C)
+    val Bad = Color(0xFFE06C6C)
+
+    val Mono = FontFamily.Monospace
+}
+
+private val scheme = darkColorScheme(
+    primary = Xr.Accent,
+    onPrimary = Xr.OnAccent,
+    primaryContainer = Xr.AccentSoft,
+    onPrimaryContainer = Xr.Accent,
+    secondary = Xr.TextMuted,
+    secondaryContainer = Xr.SurfaceHi,
+    onSecondaryContainer = Xr.Text,
+    background = Xr.Bg,
+    onBackground = Xr.Text,
+    surface = Xr.Bg,
+    onSurface = Xr.Text,
+    surfaceVariant = Xr.Surface,
+    onSurfaceVariant = Xr.TextMuted,
+    surfaceContainer = Xr.Surface,
+    surfaceContainerHigh = Xr.SurfaceHi,
+    surfaceContainerHighest = Xr.SurfaceHi,
+    surfaceContainerLow = Xr.Surface,
+    outline = Xr.Border,
+    outlineVariant = Xr.Line,
+    error = Xr.Bad,
+)
+
+private val typography = Typography().let { t ->
+    t.copy(
+        bodyLarge = t.bodyLarge.copy(color = Xr.Text),
+        bodyMedium = t.bodyMedium.copy(color = Xr.Text),
+        bodySmall = t.bodySmall.copy(color = Xr.TextDim),
+        labelLarge = t.labelLarge.copy(fontWeight = FontWeight.Bold),
+    )
+}
+
+@Composable
+fun XrTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = scheme, typography = typography, content = content)
+}
+
+// ---- shared building blocks -------------------------------------------------------------------
+
+/** Small caps label above a group: "SESSION", "PRESETS". */
+@Composable
+fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text.uppercase(), modifier,
+        color = Xr.TextDim, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.12.em,
+    )
+}
+
+/** Rounded card; `raised` uses the lighter surface (hero card). */
+@Composable
+fun XrCard(
+    modifier: Modifier = Modifier,
+    raised: Boolean = false,
+    radius: Dp = 20.dp,
+    padding: Dp = 18.dp,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(radius)).background(if (raised) Xr.SurfaceHi else Xr.Surface).padding(padding),
+        content = content,
+    )
+}
+
+@Composable
+fun StatusDot(color: Color, size: Dp = 8.dp, halo: Boolean = false) {
+    Box(
+        Modifier.size(if (halo) size + 12.dp else size).background(if (halo) color.copy(alpha = 0.15f) else Color.Transparent, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) { Box(Modifier.size(size).background(color, CircleShape)) }
+}
+
+/** Pill chip; selected = accent tint. Min 44 dp tall. */
+@Composable
+fun Pill(
+    text: String,
+    selected: Boolean = false,
+    dashed: Boolean = false,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier
+            .clip(shape)
+            .background(when { selected -> Xr.AccentSoft; dashed -> Color.Transparent; else -> Xr.SurfaceHi })
+            .then(if (dashed) Modifier.border(BorderStroke(1.dp, Xr.Border), shape) else Modifier)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = when { selected -> Xr.Accent; dashed -> Xr.TextDim; else -> Xr.TextMuted },
+            fontSize = 14.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1,
+        )
+    }
+}
+
+/** Filled primary action, 56 dp tall. */
+@Composable
+fun PrimaryButton(text: String, icon: ImageVector? = null, enabled: Boolean = true, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Row(
+        modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(16.dp))
+            .background(if (enabled) Xr.Accent else Xr.SurfaceHi)
+            .clickable(enabled = enabled, onClick = onClick),
+        horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val tint = if (enabled) Xr.OnAccent else Xr.TextDim
+        if (icon != null) { Icon(icon, null, Modifier.size(22.dp), tint = tint); Spacer(Modifier.width(10.dp)) }
+        Text(text, color = tint, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold)
+    }
+}
+
+/** Quiet text action, 44 dp tall. */
+@Composable
+fun QuietButton(text: String, modifier: Modifier = Modifier, color: Color = Xr.TextDim, onClick: () -> Unit) {
+    Box(modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+        Text(text, color = color, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** 56 dp row with a chevron, used for the Setup / Settings / Diagnostics list. */
+@Composable
+fun ChevronRow(title: String, trailing: String? = null, trailingColor: Color = Xr.TextDim, divider: Boolean = true, onClick: () -> Unit) {
+    Column {
+        Row(
+            Modifier.fillMaxWidth().height(56.dp).clickable(onClick = onClick).padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, Modifier.weight(1f), color = Xr.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            if (trailing != null) { Text(trailing, color = trailingColor, fontSize = 13.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.width(8.dp)) }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = Xr.TextDim)
+        }
+        if (divider) Divider()
+    }
+}
+
+@Composable
+fun Divider(modifier: Modifier = Modifier) { Box(modifier.fillMaxWidth().height(1.dp).background(Xr.Line)) }
+
+/** Label + switch, 52 dp tall. Optional caption under the label. */
+@Composable
+fun ToggleRow(label: String, checked: Boolean, caption: String? = null, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+            Text(label, color = Xr.Text, fontSize = 15.sp)
+            if (caption != null) Text(caption, color = Xr.TextDim, fontSize = 13.sp)
+        }
+        Switch(
+            checked = checked, onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Xr.OnAccent, checkedTrackColor = Xr.Accent,
+                uncheckedThumbColor = Xr.TextDim, uncheckedTrackColor = Xr.Line, uncheckedBorderColor = Color.Transparent,
+            ),
+        )
+    }
+}
+
+/** Label + value row, 52 dp, for read-only values or ones that open a menu. */
+@Composable
+fun ValueRow(label: String, value: String, modifier: Modifier = Modifier, mono: Boolean = false, onClick: (() -> Unit)? = null) {
+    Row(
+        modifier.fillMaxWidth().heightIn(min = 52.dp).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f), color = Xr.Text, fontSize = 15.sp)
+        Text(
+            if (onClick != null) "$value ›" else value,
+            color = Xr.TextDim, fontSize = 15.sp, fontFamily = if (mono) Xr.Mono else FontFamily.Default,
+        )
+    }
+}
+
+/**
+ * Slider with a label and a mono value on the right; thin track, 20 dp round thumb.
+ * Commits on release only (each glasses command is a USB round trip).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ValueSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    valueText: (Float) -> String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onCommit: (Float) -> Unit,
+) {
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val shown = dragging ?: value.coerceIn(range.start, range.endInclusive)
+    Column(modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth()) {
+            Text(label, Modifier.weight(1f), color = Xr.Text, fontSize = 14.sp)
+            Text(valueText(shown), color = Xr.TextDim, fontSize = 13.sp, fontFamily = Xr.Mono)
+        }
+        Slider(
+            value = shown,
+            onValueChange = { dragging = it },
+            onValueChangeFinished = { val v = dragging; dragging = null; if (v != null) onCommit(v) },
+            valueRange = range,
+            steps = steps,
+            enabled = enabled,
+            colors = SliderDefaults.colors(
+                thumbColor = Xr.Text, activeTrackColor = Xr.Accent, inactiveTrackColor = Xr.Line,
+                activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent,
+                disabledThumbColor = Xr.TextDim, disabledActiveTrackColor = Xr.Border, disabledInactiveTrackColor = Xr.Line,
+            ),
+            thumb = { Box(Modifier.size(20.dp).background(if (enabled) Xr.Text else Xr.TextDim, CircleShape)) },
+            track = { state ->
+                SliderDefaults.Track(
+                    sliderState = state,
+                    modifier = Modifier.height(6.dp),
+                    colors = SliderDefaults.colors(
+                        activeTrackColor = Xr.Accent, inactiveTrackColor = Xr.Line,
+                        activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent,
+                        disabledActiveTrackColor = Xr.Border, disabledInactiveTrackColor = Xr.Line,
+                    ),
+                    enabled = enabled,
+                    thumbTrackGapSize = 0.dp,
+                    drawStopIndicator = null,
+                )
+            },
+        )
+    }
+}
+
+/** Custom segmented control: 14 dp shell, 10 dp items, 44 dp tall. */
+@Composable
+fun Segmented(
+    options: List<Pair<Int, String>>,
+    selected: Int,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    Row(
+        modifier.clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        options.forEach { (key, label) ->
+            val on = key == selected
+            Box(
+                Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
+                    .background(if (on) Xr.Accent else Color.Transparent)
+                    .clickable { onSelect(key) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, color = if (on) Xr.OnAccent else Xr.TextMuted, fontSize = 14.sp, fontWeight = if (on) FontWeight.ExtraBold else FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/** [Segmented] wrapped onto rows of [columns] items, for option sets too long for one row. */
+@Composable
+fun SegmentedGrid(
+    options: List<Pair<Int, String>>,
+    selected: Int,
+    columns: Int,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    Column(
+        modifier.clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi).padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        options.chunked(columns).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                row.forEach { (key, label) ->
+                    val on = key == selected
+                    Box(
+                        Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (on) Xr.Accent else Color.Transparent)
+                            .clickable { onSelect(key) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(label, color = if (on) Xr.OnAccent else Xr.TextMuted, fontSize = 14.sp, fontWeight = if (on) FontWeight.ExtraBold else FontWeight.SemiBold)
+                    }
+                }
+                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+/**
+ * Greys out and blocks [content] when [reason] is set (a feature the glasses or phone can't do),
+ * with the reason above it unless [showReason] is false (a banner says it once for a group).
+ * With no reason it is just [content].
+ */
+@Composable
+fun AvailableWhen(reason: String?, showReason: Boolean = true, content: @Composable () -> Unit) {
+    if (reason == null) { content(); return }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (showReason) Text(reason, color = Xr.TextDim, fontSize = 12.sp)
+        Box(Modifier.alpha(0.38f)) {
+            content()
+            Box(
+                Modifier.matchParentSize().pointerInput(Unit) {
+                    awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
+                },
+            )
+        }
+    }
+}
+
+/** Square icon button on the raised surface (recenter, lock). */
+@Composable
+fun IconSquare(icon: ImageVector, description: String, size: Dp = 48.dp, shape: Shape = RoundedCornerShape(14.dp), tint: Color = Xr.Text, background: Color = Xr.SurfaceHi, onClick: () -> Unit) {
+    Box(Modifier.size(size).clip(shape).background(background).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Icon(icon, description, Modifier.size(22.dp), tint = tint)
+    }
+}
+
+/** Header for sub-screens: back chevron + title. */
+@Composable
+fun SubScreenHeader(title: String, onBack: () -> Unit) {
+    Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Back", Modifier.size(24.dp).rotate(180f), tint = Xr.TextMuted)
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(title, color = Xr.Text, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.02).em)
+    }
+}
+
+val HeroNumber = TextStyle(fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.03).em, color = Xr.Text)

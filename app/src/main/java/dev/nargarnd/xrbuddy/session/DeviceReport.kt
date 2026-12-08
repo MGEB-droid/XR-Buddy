@@ -1,0 +1,52 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.hardware.display.DisplayManager
+import dev.nargarnd.xrbuddy.BuildConfig
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.media.depth.DepthPerf
+
+/**
+ * Everything needed to add support for a phone or glasses nobody here can test: what the phone is,
+ * what every display announces (product name, modes), what is on USB, which glasses layer the app
+ * picked and what it can do, and how fast the depth model runs. Copied from Diagnostics and sent by
+ * whoever has the hardware. No serial numbers or account data.
+ */
+object DeviceReport {
+
+    fun build(app: XrBuddyApp): String = buildString {
+        appendLine("XR Buddy ${BuildConfig.VERSION_NAME} device report")
+        appendLine("Phone: ${PhoneProfile.describe()}")
+        appendLine()
+
+        appendLine("Displays:")
+        app.getSystemService(DisplayManager::class.java).displays.forEach { d ->
+            val modes = d.supportedModes.joinToString { "${it.physicalWidth}x${it.physicalHeight}@${"%.0f".format(it.refreshRate)}" }
+            appendLine("  id=${d.displayId} '${d.name}' product='${d.deviceProductInfo?.name ?: ""}' maker=${d.deviceProductInfo?.manufacturerPnpId ?: "?"} " +
+                "flags=0x${Integer.toHexString(d.flags)} now=${d.mode.physicalWidth}x${d.mode.physicalHeight}@${"%.0f".format(d.mode.refreshRate)} modes=[$modes]")
+        }
+        val glassesDisplay = app.displays.display.value
+        val unknown = app.displays.unknown.value
+        appendLine("Glasses display: ${glassesDisplay?.let { "id=${it.displayId} '${it.productName.ifEmpty { it.name }}' model=${it.model?.brand ?: "unknown (user said glasses)"}" } ?: "none"}")
+        if (unknown != null) appendLine("Unanswered external display: '${unknown.productName.ifEmpty { unknown.name }}' ${unknown.width}x${unknown.height}")
+        appendLine()
+
+        appendLine(UsbInventory.describe(app))
+        appendLine()
+
+        val viture = app.viture
+        appendLine("Glasses layer: ${if (viture != null) "VITURE (${viture.link.kind}${if (dev.nargarnd.xrbuddy.glasses.GlassesBridge.available) ", SDK in this build" else ", no SDK in this build"})" else "display-only"}${if (app.glassesStore.forceGeneric.value) " (forced)" else ""}")
+        app.glasses.state.value.let { s ->
+            appendLine("  name='${s.marketName}' firmware='${s.firmware}' sdk='${s.sdkVersion}' phase=${s.phase} nativeDof=${s.supportsNativeDof} displayMode=0x${Integer.toHexString(s.displayMode)}")
+        }
+        appendLine("  capabilities: ${app.glasses.capabilities.value}")
+        appendLine("  canvas now: ${app.glasses.currentCanvas?.label ?: "?"}")
+        appendLine()
+
+        appendLine("Session: ${app.session.state.value}; display mode ${app.session.displayMode().label}")
+        SessionManager.DisplayMode.entries.forEach { m -> app.session.unavailableReason(m)?.let { appendLine("  ${m.label}: $it") } }
+        appendLine("Shizuku / shell: ${app.shell.state.value::class.simpleName}")
+        appendLine("Display: ${app.session.recovery.summary()}")
+        appendLine("Depth model: ${DepthPerf.measures.value.entries.joinToString { (p, m) -> "${p.name} ${m.ms} ms on ${m.accelerator}" }.ifEmpty { "not run yet" }}")
+        appendLine(app.npu.report())
+    }
+}

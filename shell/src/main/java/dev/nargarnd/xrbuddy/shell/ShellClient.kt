@@ -1,0 +1,133 @@
+package dev.nargarnd.xrbuddy.shell
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.IBinder
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import rikka.shizuku.Shizuku
+
+/**
+ * App-side handle on Shizuku and on our [ShellService]. Tracks Shizuku availability and
+ * permission, binds the UserService, and exposes the bound [IShellService].
+ */
+class ShellClient(
+    private val context: Context,
+    private val debuggable: Boolean,
+    private val log: (String) -> Unit,
+) {
+    sealed interface State {
+        /** Shizuku app not running / binder not received. */
+        data object Unavailable : State
+        /** Shizuku running but we lack its permission. */
+        data object NeedsPermission : State
+        /** Permission granted, UserService not bound yet. */
+        data object Binding : State
+        data class Ready(val service: IShellService, val uid: Int) : State
+        data class Failed(val reason: String) : State
+    }
+
+    private val _state = MutableStateFlow<State>(State.Unavailable)
+    val state: StateFlow<State> = _state
+
+    private val args = Shizuku.UserServiceArgs(ComponentName(context.packageName, ShellService::class.java.name))
+        .daemon(false)
+        .processNameSuffix("shell")
+        .debuggable(debuggable)
+        .version(SERVICE_VERSION)
+        .tag("xrbuddy")
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder?) {
+            if (binder == null || !binder.pingBinder()) {
+                _state.value = State.Failed("UserService binder invalid")
+                return
+            }
+            val service = IShellService.Stub.asInterface(binder)
+            val uid = runCatching { service.uid }.getOrDefault(-1)
+            log("Shell service bound, uid=$uid")
+            _state.value = State.Ready(service, uid)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            log("Shell service disconnected")
+            refresh()
+        }
+    }
+
+    private val binderReceived = Shizuku.OnBinderReceivedListener { refresh() }
+    private val binderDead = Shizuku.OnBinderDeadListener {
+        log("Shizuku binder died")
+        _state.value = State.Unavailable
+    }
+    private val permissionResult = Shizuku.OnRequestPermissionResultListener { code, result ->
+        if (code == PERMISSION_REQUEST_CODE) {
+            log("Shizuku permission result: ${if (result == PackageManager.PERMISSION_GRANTED) "granted" else "denied"}")
+            refresh()
+        }
+    }
+
+    fun attach() {
+        Shizuku.addBinderReceivedListenerSticky(binderReceived)
+        Shizuku.addBinderDeadListener(binderDead)
+        Shizuku.addRequestPermissionResultListener(permissionResult)
+    }
+
+    fun detach() {
+        Shizuku.removeBinderReceivedListener(binderReceived)
+        Shizuku.removeBinderDeadListener(binderDead)
+        Shizuku.removeRequestPermissionResultListener(permissionResult)
+    }
+
+    /** Re-evaluates Shizuku state and binds the service when possible. */
+    fun refresh() {
+        if (!Shizuku.pingBinder()) {
+            _state.value = State.Unavailable
+            return
+        }
+        if (Shizuku.isPreV11()) {
+            _state.value = State.Failed("Shizuku too old (pre v11)")
+            return
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            _state.value = State.NeedsPermission
+            return
+        }
+        if (_state.value is State.Ready) return
+        bind()
+    }
+
+    fun requestPermission() {
+        if (!Shizuku.pingBinder()) return
+        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            refresh(); return
+        }
+        Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
+    }
+
+    private fun bind() {
+        _state.value = State.Binding
+        try {
+            Shizuku.bindUserService(args, connection)
+        } catch (t: Throwable) {
+            _state.value = State.Failed("bindUserService: $t")
+        }
+    }
+
+    val service: IShellService?
+        get() = (_state.value as? State.Ready)?.service
+
+    /** Suspends until the service is bound (or throws after [timeoutMs]). */
+    suspend fun await(timeoutMs: Long = 8_000): IShellService = withTimeout(timeoutMs) {
+        (state.first { it is State.Ready } as State.Ready).service
+    }
+
+    companion object {
+        const val PERMISSION_REQUEST_CODE = 0x5A1
+        const val SERVICE_VERSION = 5
+    }
+}

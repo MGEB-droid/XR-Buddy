@@ -1,0 +1,423 @@
+package dev.nargarnd.xrbuddy.shell
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.os.Build
+import android.os.IBinder
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceControl
+import androidx.annotation.Keep
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.lang.reflect.Method
+import java.util.concurrent.TimeUnit
+import kotlin.system.exitProcess
+
+/**
+ * Shizuku UserService. Instantiated by the Shizuku server in a fresh process running as the
+ * shell uid, with this app's APK on the classpath. Everything privileged lives here.
+ *
+ * Shizuku requires a public no-arg constructor or a (Context) constructor.
+ */
+@Keep
+class ShellService : IShellService.Stub {
+
+    /** Context from Shizuku, when it passed one; needed for DisplayManager. */
+    private var context: Context? = null
+
+    @Keep
+    constructor() : super() {
+        init()
+    }
+
+    @Keep
+    constructor(context: Context) : super() {
+        this.context = context
+        init()
+    }
+
+    private fun init() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            // Exempt every hidden API for this process; reflection below relies on it.
+            HiddenApiBypass.addHiddenApiExemptions("")
+        }
+        Log.i(TAG, "ShellService started, uid=${Process.myUid()} pid=${Process.myPid()}")
+    }
+
+    override fun destroy() {
+        Log.i(TAG, "destroy()")
+        exitProcess(0)
+    }
+
+    override fun getUid(): Int = Process.myUid()
+
+    // ------------------------------------------------------------------ shell
+
+    /**
+     * Runs [command] under toybox `timeout`, so a command that never exits (logcat, top, a stuck
+     * `am`) is killed instead of blocking this binder thread forever while stdout is drained.
+     */
+    override fun exec(command: String): String {
+        return try {
+            val proc = ProcessBuilder("timeout", "-k", "5", EXEC_TIMEOUT_S.toString(), "sh", "-c", command)
+                .redirectErrorStream(true).start()
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+            if (!proc.waitFor(EXEC_TIMEOUT_S + 10, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                out + "\n[timeout]"
+            } else if (proc.exitValue() == 124) {
+                out.trimEnd() + "\n[timeout after ${EXEC_TIMEOUT_S}s]"
+            } else {
+                out.trimEnd()
+            }
+        } catch (t: Throwable) {
+            "[exec failed: $t]"
+        }
+    }
+
+    // ------------------------------------------------------------------ probe
+
+    override fun probe(): String = buildString {
+        appendLine("uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT}")
+        appendLine("InputManagerGlobal: ${runCatching { inputManagerGlobal(); "ok" }.getOrElse { "FAIL $it" }}")
+        appendLine("InputEvent.setDisplayId: ${runCatching {
+            val ev = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)
+            setDisplayId(ev, 2)
+            "ok (displayId=${HiddenApiBypass.invoke(InputEvent::class.java, ev, "getDisplayId")})"
+        }.getOrElse { "FAIL $it" }}")
+        appendLine("DisplayControl: ${runCatching { displayControlClass(); "ok" }.getOrElse { "FAIL $it" }}")
+        appendLine("physical ids: ${runCatching { physicalDisplayIds().joinToString() }.getOrElse { "FAIL $it" }}")
+        appendLine("internal id: ${runCatching { internalPhysicalDisplayId().toString() }.getOrElse { "FAIL $it" }}")
+        appendLine("SurfaceControl.setDisplayPowerMode: ${runCatching {
+            HiddenApiBypass.getDeclaredMethod(SurfaceControl::class.java, "setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType); "ok"
+        }.getOrElse { "FAIL $it" }}")
+        appendLine("SurfaceControl.setDisplayBrightness: ${runCatching {
+            HiddenApiBypass.getDeclaredMethod(SurfaceControl::class.java, "setDisplayBrightness", IBinder::class.java, Float::class.javaPrimitiveType); "ok"
+        }.getOrElse { "FAIL $it" }}")
+    }
+
+    // ------------------------------------------------------------------ input
+
+    private var inputManagerGlobalInstance: Any? = null
+
+    private fun inputManagerGlobal(): Any {
+        inputManagerGlobalInstance?.let { return it }
+        val cls = Class.forName("android.hardware.input.InputManagerGlobal")
+        val inst = HiddenApiBypass.invoke(cls, null, "getInstance")
+        inputManagerGlobalInstance = inst
+        return inst
+    }
+
+    // Hidden methods called for every injected event, resolved once: HiddenApiBypass.invoke looks a
+    // method up by name, scanning the class's methods, on every call. The process is exempt from
+    // hidden-API checks (init), so plain reflection reaches them; should a lookup fail, the by-name
+    // call is used as before.
+    private val injectInputEvent: Method? by lazy {
+        runCatching { inputManagerGlobal().javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType) }
+            .onFailure { Log.w(TAG, "injectInputEvent lookup failed; using HiddenApiBypass", it) }.getOrNull()
+    }
+    private val setDisplayIdMethod: Method? by lazy {
+        runCatching { InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType) }.getOrNull()
+    }
+    private val setActionButtonMethod: Method? by lazy {
+        runCatching { MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType) }.getOrNull()
+    }
+
+    private fun inject(event: InputEvent): Boolean {
+        val img = inputManagerGlobal()
+        // INJECT_INPUT_EVENT_MODE_ASYNC = 0
+        return (injectInputEvent?.invoke(img, event, 0) ?: HiddenApiBypass.invoke(img.javaClass, img, "injectInputEvent", event, 0)) as Boolean
+    }
+
+    private fun setDisplayId(event: InputEvent, displayId: Int) {
+        // Both are void: invoke() returns null, so no elvis here.
+        val m = setDisplayIdMethod
+        if (m != null) m.invoke(event, displayId) else HiddenApiBypass.invoke(InputEvent::class.java, event, "setDisplayId", displayId)
+    }
+
+    private fun mouseEvent(
+        displayId: Int, action: Int, x: Float, y: Float, buttonState: Int,
+        vscroll: Float, hscroll: Float, downTime: Long, eventTime: Long, actionButton: Int = 0
+    ): MotionEvent {
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_MOUSE
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = if (buttonState != 0) 1f else 0f
+            size = 1f
+            if (vscroll != 0f) setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll)
+            if (hscroll != 0f) setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll)
+        })
+        val ev = MotionEvent.obtain(
+            downTime, eventTime, action, 1, props, coords,
+            0, buttonState, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
+        )
+        setDisplayId(ev, displayId)
+        if (actionButton != 0) {
+            val m = setActionButtonMethod
+            if (m != null) m.invoke(ev, actionButton) else HiddenApiBypass.invoke(MotionEvent::class.java, ev, "setActionButton", actionButton)
+        }
+        return ev
+    }
+
+    override fun injectMouse(
+        displayId: Int, action: Int, x: Float, y: Float, buttonState: Int,
+        vscroll: Float, hscroll: Float, downTime: Long
+    ): Boolean {
+        return try {
+            val now = SystemClock.uptimeMillis()
+            val down = if (downTime > 0) downTime else now
+            val actionButton = when (action) {
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE ->
+                    if (buttonState != 0) buttonState else MotionEvent.BUTTON_PRIMARY
+                else -> 0
+            }
+            val ev = mouseEvent(displayId, action, x, y, buttonState, vscroll, hscroll, down, now, actionButton)
+            val ok = inject(ev)
+            ev.recycle()
+            ok
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectMouse failed", t)
+            false
+        }
+    }
+
+    override fun injectClick(displayId: Int, x: Float, y: Float, button: Int): Boolean {
+        val btn = if (button != 0) button else MotionEvent.BUTTON_PRIMARY
+        val down = SystemClock.uptimeMillis()
+        var ok = injectMouse(displayId, MotionEvent.ACTION_DOWN, x, y, btn, 0f, 0f, down)
+        ok = injectMouse(displayId, MotionEvent.ACTION_BUTTON_PRESS, x, y, btn, 0f, 0f, down) && ok
+        ok = injectMouse(displayId, MotionEvent.ACTION_BUTTON_RELEASE, x, y, 0, 0f, 0f, down) && ok
+        ok = injectMouse(displayId, MotionEvent.ACTION_UP, x, y, 0, 0f, 0f, down) && ok
+        return ok
+    }
+
+    override fun injectKey(displayId: Int, keyCode: Int): Boolean {
+        return try {
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(
+                now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+            )
+            setDisplayId(down, displayId)
+            val up = KeyEvent(
+                now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keyCode, 0, 0,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
+            )
+            setDisplayId(up, displayId)
+            inject(down) && inject(up)
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectKey failed", t)
+            false
+        }
+    }
+
+    override fun injectKeyAction(displayId: Int, action: Int, keyCode: Int, metaState: Int, source: Int, repeat: Int): Boolean {
+        return try {
+            val now = SystemClock.uptimeMillis()
+            val ev = KeyEvent(now, now, action, keyCode, repeat, metaState, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                if (source != 0) source else InputDevice.SOURCE_GAMEPAD)
+            setDisplayId(ev, displayId)
+            inject(ev)
+        } catch (t: Throwable) {
+            Log.e(TAG, "injectKeyAction failed", t)
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------ display power
+
+    private var displayControl: Class<*>? = null
+
+    /**
+     * com.android.server.display.DisplayControl lives in services.jar (API 34+). Load it the way
+     * scrcpy and Extinguish do: a class loader over services.jar plus the android_servers JNI lib.
+     */
+    private fun displayControlClass(): Class<*> {
+        displayControl?.let { return it }
+        val factory = Class.forName("com.android.internal.os.ClassLoaderFactory")
+        val create = factory.getDeclaredMethod(
+            "createClassLoader",
+            String::class.java, String::class.java, String::class.java, ClassLoader::class.java,
+            Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, String::class.java
+        )
+        val loader = create.invoke(
+            null, "/system/framework/services.jar", null, null,
+            ClassLoader.getSystemClassLoader(), 0, true, null
+        ) as ClassLoader
+        val cls = loader.loadClass("com.android.server.display.DisplayControl")
+        val load = Runtime::class.java.getDeclaredMethod("loadLibrary0", Class::class.java, String::class.java)
+        load.isAccessible = true
+        load.invoke(Runtime.getRuntime(), cls, "android_servers")
+        displayControl = cls
+        return cls
+    }
+
+    private fun physicalDisplayIds(): LongArray =
+        displayControlClass().getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
+
+    private fun physicalDisplayToken(id: Long): IBinder =
+        displayControlClass().getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
+            .invoke(null, id) as IBinder
+
+    /** The phone panel's physical id; it does not change while the system runs. */
+    private var internalDisplayId: Long? = null
+
+    /** Internal panel = the SurfaceFlinger display whose connectionType is Internal. */
+    private fun internalPhysicalDisplayId(): Long = internalDisplayId ?: findInternalPhysicalDisplayId().also { internalDisplayId = it }
+
+    private fun findInternalPhysicalDisplayId(): Long {
+        val dump = exec("dumpsys SurfaceFlinger --displays")
+        val re = Regex("""Display (\d+)[\s\S]*?connectionType=(\w+)""")
+        val internal = re.findAll(dump).firstOrNull { it.groupValues[2].equals("Internal", true) }
+        if (internal != null) return internal.groupValues[1].toLong()
+        return physicalDisplayIds().first()
+    }
+
+    override fun setInternalDisplayPower(on: Boolean): Boolean {
+        return try {
+            val token = physicalDisplayToken(internalPhysicalDisplayId())
+            val mode = if (on) POWER_MODE_NORMAL else POWER_MODE_OFF
+            HiddenApiBypass.invoke(SurfaceControl::class.java, null, "setDisplayPowerMode", token, mode)
+            Log.i(TAG, "setDisplayPowerMode($mode) ok")
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "setInternalDisplayPower failed", t)
+            false
+        }
+    }
+
+    override fun setInternalDisplayBrightness(brightness: Float): Boolean {
+        return try {
+            val token = physicalDisplayToken(internalPhysicalDisplayId())
+            val r = HiddenApiBypass.invoke(SurfaceControl::class.java, null, "setDisplayBrightness", token, brightness)
+            (r as? Boolean) ?: true
+        } catch (t: Throwable) {
+            Log.e(TAG, "setInternalDisplayBrightness failed", t)
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------ virtual displays
+
+    private val virtualDisplays = mutableMapOf<Int, VirtualDisplay>()
+
+    /**
+     * A DisplayManager whose calls are made in the name of the shell package. DisplayManagerService
+     * checks that the package passed with createVirtualDisplay belongs to the calling uid, and ours
+     * (this APK's) does not belong to uid 2000; "com.android.shell" does, and with it come shell's
+     * ADD_TRUSTED_DISPLAY / CAPTURE_VIDEO_OUTPUT, which let the display host any app.
+     */
+    private val shellDisplayManager: DisplayManager by lazy {
+        val base = context ?: error("Shizuku gave no Context")
+        val asShell = object : ContextWrapper(base) {
+            override fun getPackageName() = "com.android.shell"
+            override fun getOpPackageName() = "com.android.shell"
+        }
+        DisplayManager::class.java.getDeclaredConstructor(Context::class.java).newInstance(asShell)
+    }
+
+    override fun createVirtualDisplay(name: String, width: Int, height: Int, densityDpi: Int, flags: Int, surface: Surface): Int {
+        return try {
+            val vd = shellDisplayManager.createVirtualDisplay(name, width, height, densityDpi, surface, flags)
+                ?: return -1
+            val id = vd.display.displayId
+            synchronized(virtualDisplays) { virtualDisplays[id] = vd }
+            Log.i(TAG, "virtual display $id '$name' ${width}x$height@$densityDpi flags=0x${Integer.toHexString(flags)}")
+            id
+        } catch (t: Throwable) {
+            Log.e(TAG, "createVirtualDisplay failed", t)
+            -1
+        }
+    }
+
+    override fun createVirtualDisplayAt(name: String, width: Int, height: Int, densityDpi: Int, flags: Int, surface: Surface, refreshRate: Float): Int {
+        return try {
+            val config = android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, densityDpi)
+                .setFlags(flags).setSurface(surface).setRequestedRefreshRate(refreshRate).build()
+            val vd = shellDisplayManager.createVirtualDisplay(config, null, null) ?: return -1
+            val id = vd.display.displayId
+            synchronized(virtualDisplays) { virtualDisplays[id] = vd }
+            Log.i(TAG, "virtual display $id '$name' ${width}x$height@$densityDpi ${refreshRate}Hz flags=0x${Integer.toHexString(flags)}")
+            id
+        } catch (t: Throwable) {
+            Log.e(TAG, "createVirtualDisplayAt failed", t)
+            -1
+        }
+    }
+
+    override fun releaseVirtualDisplay(displayId: Int) {
+        synchronized(virtualDisplays) { virtualDisplays.remove(displayId) }?.release()
+    }
+
+    // ------------------------------------------------------------------ audio routing
+
+    /**
+     * Android's preferred device per audio strategy (system API, MODIFY_AUDIO_ROUTING, which shell
+     * holds). Glasses with both USB audio and DisplayPort audio get media on the one that connected
+     * last; on some phones their USB audio crackles, so the app asks for the other.
+     */
+    private val audioManager: android.media.AudioManager by lazy {
+        val base = context ?: error("Shizuku gave no Context")
+        base.getSystemService(android.media.AudioManager::class.java)
+    }
+
+    /** The product strategy that plays USAGE_MEDIA. */
+    private fun mediaStrategy(): Any {
+        val strategies = HiddenApiBypass.invoke(android.media.AudioManager::class.java, null, "getAudioProductStrategies") as List<*>
+        val media = android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build()
+        return strategies.firstOrNull { s -> s != null && HiddenApiBypass.invoke(s.javaClass, s, "supportsAudioAttributes", media) == true }
+            ?: error("no audio strategy for media")
+    }
+
+    override fun setMediaPreferredDevice(type: Int, address: String?): String = try {
+        val strategy = mediaStrategy()
+        val am = audioManager
+        val done = if (type == 0) {
+            // Removing a preference that isn't there is refused (BAD_VALUE): nothing to do is done.
+            if (HiddenApiBypass.invoke(android.media.AudioManager::class.java, am, "getPreferredDeviceForStrategy", strategy) == null) true
+            else HiddenApiBypass.invoke(android.media.AudioManager::class.java, am, "removePreferredDeviceForStrategy", strategy)
+        } else {
+            val device = HiddenApiBypass.newInstance(
+                Class.forName("android.media.AudioDeviceAttributes"), AUDIO_ROLE_OUTPUT, type, address.orEmpty(),
+            )
+            HiddenApiBypass.invoke(android.media.AudioManager::class.java, am, "setPreferredDeviceForStrategy", strategy, device)
+        }
+        Log.i(TAG, "media preferred device ${if (type == 0) "removed" else "$type '$address'"}: $done")
+        if (done == true) "ok" else "refused ($done)"
+    } catch (t: Throwable) {
+        val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        Log.e(TAG, "setMediaPreferredDevice failed", cause)
+        cause.toString()
+    }
+
+    override fun getMediaPreferredDevice(): String = try {
+        val d = HiddenApiBypass.invoke(android.media.AudioManager::class.java, audioManager, "getPreferredDeviceForStrategy", mediaStrategy())
+        if (d == null) "none" else "${HiddenApiBypass.invoke(d.javaClass, d, "getType")} ${HiddenApiBypass.invoke(d.javaClass, d, "getAddress")}"
+    } catch (t: Throwable) {
+        ((t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t).toString()
+    }
+
+    companion object {
+        private const val TAG = "XrBuddyShell"
+        private const val EXEC_TIMEOUT_S = 30L
+        private const val POWER_MODE_OFF = 0
+        private const val POWER_MODE_NORMAL = 2
+        /** AudioDeviceAttributes.ROLE_OUTPUT. */
+        private const val AUDIO_ROLE_OUTPUT = 2
+    }
+}

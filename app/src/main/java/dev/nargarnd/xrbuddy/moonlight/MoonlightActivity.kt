@@ -1,0 +1,401 @@
+package dev.nargarnd.xrbuddy.moonlight
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import com.limelight.nvstream.http.ComputerDetails
+import com.limelight.nvstream.http.NvApp
+import com.limelight.preferences.AddComputerManually
+import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.preferences.StreamSettings
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.ui.theme.PrimaryButton
+import dev.nargarnd.xrbuddy.ui.theme.SectionLabel
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import dev.nargarnd.xrbuddy.ui.theme.XrTheme
+
+/**
+ * Moonlight on the glasses, "Cockpit library" (design canvas, Moonlight A): the PC, what it runs
+ * and the list of PCs on the left; the game grid (or pairing / offline card) on the right, laid out
+ * like Glasses Home. Hosts, pairing and app lists come from Artemis' services ([MoonlightModel]);
+ * a game starts in Artemis' own stream activity on this display. Its settings and "add by IP"
+ * screens are still Artemis' own.
+ */
+class MoonlightActivity : ComponentActivity() {
+
+    private lateinit var model: MoonlightModel
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val app = XrBuddyApp.from(this)
+        model = MoonlightModel(applicationContext, lifecycleScope, app.log::log)
+        setContent {
+            XrTheme {
+                val state by model.state.collectAsStateWithLifecycle()
+                MoonlightScreen(
+                    state = state,
+                    model = model,
+                    onBack = { finish() },
+                    onPlay = { pc, game -> model.play(this, pc, game) },
+                    onAddComputer = { startActivity(Intent(this, AddComputerManually::class.java)) },
+                    onSettings = { startActivity(Intent(this, StreamSettings::class.java)) },
+                )
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        model.start()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        model.stop()
+    }
+}
+
+@Composable
+private fun MoonlightScreen(
+    state: MoonlightModel.State,
+    model: MoonlightModel,
+    onBack: () -> Unit,
+    onPlay: (MoonlightModel.Pc, NvApp) -> Unit,
+    onAddComputer: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    val pc = state.pc
+    // Starting another game first quits the running one; ask before that.
+    var confirmSwitch by remember { mutableStateOf<NvApp?>(null) }
+
+    Box(Modifier.fillMaxSize().background(Xr.Bg)) {
+        Row(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 56.dp), horizontalArrangement = Arrangement.spacedBy(64.dp)) {
+            // ---- left column: PC, now playing, computers
+            Column(Modifier.width(347.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                Row(
+                    Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onBack).padding(end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, null, Modifier.size(18.dp), tint = Xr.TextDim)
+                    Text("Glasses Home", color = Xr.TextDim, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        pc?.name ?: "Moonlight", color = Xr.Text, fontSize = 44.sp, fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-0.03).em, lineHeight = 46.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    val (dot, status) = statusOf(pc, state.ready)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
+                        Text(status, color = Xr.TextMuted, fontSize = 16.sp)
+                    }
+                    StreamReadout()
+                }
+                val running = state.running
+                if (pc != null && running != null) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Xr.Surface).padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        SectionLabel("Now playing")
+                        Text(running.appName, color = Xr.Text, fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        PrimaryButton("Resume", icon = Icons.Filled.PlayArrow) { onPlay(pc, running) }
+                        Box(
+                            Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(12.dp)).background(Xr.SurfaceHi).clickable { model.quit(pc) },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("Quit game", color = Xr.TextMuted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+                state.message?.let {
+                    Text(it, color = Xr.Warn, fontSize = 15.sp, modifier = Modifier.clickable { model.dismissMessage() })
+                }
+                Spacer(Modifier.weight(1f))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionLabel("Computers")
+                    state.pcs.forEach { p ->
+                        NavRow(p.name, Icons.Filled.Computer, selected = p.uuid == state.selected, trailing = if (!p.paired && p.online) "Not paired" else null) { model.select(p.uuid) }
+                    }
+                    NavRow("Add a computer", Icons.Filled.Add, onClick = onAddComputer)
+                    NavRow("Stream settings", Icons.Filled.Tune, onClick = onSettings)
+                }
+            }
+
+            // ---- right: library, or what stands in its way
+            Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                when {
+                    state.pairing != null -> Centered { PairingCard(state.pairing, onCancel = model::cancelPairing) }
+                    pc == null -> Centered {
+                        InfoCard(
+                            title = if (state.ready) "Looking for computers" else "Starting Moonlight",
+                            body = "PCs running Apollo or Sunshine on this network show up on the left. Not found? Add one by its IP address.",
+                        )
+                    }
+                    pc.state == ComputerDetails.State.OFFLINE -> Centered {
+                        InfoCard(title = "${pc.name} is offline", body = "Turn it on, or wake it from here if Wake-on-LAN is set up.", action = "Wake ${pc.name}") { model.wake(pc) }
+                    }
+                    pc.online && !pc.paired -> Centered {
+                        InfoCard(title = "Pair with ${pc.name}", body = "Pairing is needed once. You'll get a PIN to type in Apollo on the PC.", action = "Pair") { model.pair(pc) }
+                    }
+                    !pc.online -> Centered { InfoCard(title = "Checking ${pc.name}", body = "Waiting for the PC to answer.") }
+                    else -> Library(state, pc, model, onPlay = { game ->
+                        val running = state.running
+                        if (running != null && running.appId != game.appId) confirmSwitch = game else onPlay(pc, game)
+                    })
+                }
+            }
+        }
+
+        val switchTo = confirmSwitch
+        val running = state.running
+        if (switchTo != null && pc != null && running != null) {
+            Box(Modifier.fillMaxSize().background(Color(0xCC05070A)).clickable { confirmSwitch = null }, contentAlignment = Alignment.Center) {
+                Column(
+                    Modifier.width(520.dp).clip(RoundedCornerShape(28.dp)).background(Xr.Surface).clickable(enabled = false) {}.padding(32.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    Text("Quit ${running.appName}?", color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("${switchTo.appName} can start once it closes. Unsaved progress in ${running.appName} is lost.", color = Xr.TextMuted, fontSize = 16.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(
+                            Modifier.weight(1f).height(56.dp).clip(RoundedCornerShape(16.dp)).background(Xr.SurfaceHi).clickable { confirmSwitch = null },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("Cancel", color = Xr.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                        PrimaryButton("Quit and start", modifier = Modifier.weight(1f)) {
+                            confirmSwitch = null
+                            model.quit(pc) { onPlay(pc, switchTo) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun statusOf(pc: MoonlightModel.Pc?, ready: Boolean): Pair<Color, String> = when {
+    pc == null -> Xr.TextDim to if (ready) "No PC found yet" else "Starting…"
+    pc.state == ComputerDetails.State.OFFLINE -> Xr.Bad to "Offline"
+    pc.state != ComputerDetails.State.ONLINE -> Xr.TextDim to "Checking…"
+    !pc.paired -> Xr.Warn to "Online · not paired"
+    pc.runningGameId != 0 -> Xr.Good to "Online · playing"
+    else -> Xr.Good to "Online · paired"
+}
+
+/** What a stream will ask for, from Moonlight's settings. */
+@Composable
+private fun StreamReadout() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val text = remember {
+        runCatching {
+            val p = PreferenceConfiguration.readPreferences(context)
+            val res = if (p.width > 0 && p.height > 0) "${p.width} × ${p.height}" else "Native"
+            // The codec only when forced: "auto" doesn't fit on the line.
+            val codec = when (p.videoFormat) {
+                PreferenceConfiguration.FormatOption.FORCE_AV1 -> "AV1"
+                PreferenceConfiguration.FormatOption.FORCE_HEVC -> "HEVC"
+                PreferenceConfiguration.FormatOption.FORCE_H264 -> "H.264"
+                else -> null
+            }
+            listOfNotNull(res, "${p.fps.toInt()} Hz", codec, "${p.bitrate / 1000} Mbps").joinToString(" · ")
+        }.getOrNull()
+    }
+    if (text != null) Text(text, color = Xr.TextDim, fontSize = 14.sp, fontFamily = Xr.Mono, modifier = Modifier.padding(top = 4.dp))
+}
+
+@Composable
+private fun NavRow(text: String, icon: ImageVector, selected: Boolean = false, trailing: String? = null, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Xr.AccentSoft else Color.Transparent).clickable(onClick = onClick).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        val tint = if (selected) Xr.Accent else Xr.TextMuted
+        Icon(icon, null, Modifier.size(20.dp), tint = tint)
+        Text(text, color = tint, fontSize = 15.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        if (trailing != null) Text(trailing, color = Xr.Warn, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun Centered(content: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
+}
+
+@Composable
+private fun InfoCard(title: String, body: String, action: String? = null, onAction: () -> Unit = {}) {
+    Column(
+        Modifier.width(560.dp).clip(RoundedCornerShape(28.dp)).background(Xr.Surface).padding(36.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Text(title, color = Xr.Text, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.02).em)
+        Text(body, color = Xr.TextMuted, fontSize = 16.sp, lineHeight = 24.sp)
+        if (action != null) PrimaryButton(action, onClick = onAction)
+    }
+}
+
+@Composable
+private fun PairingCard(pairing: MoonlightModel.Pairing, onCancel: () -> Unit) {
+    Column(
+        Modifier.width(580.dp).clip(RoundedCornerShape(28.dp)).background(Xr.Surface).padding(36.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Filled.Lock, null, Modifier.size(26.dp), tint = Xr.Accent)
+            Text("Pair with ${pairing.pcName}", color = Xr.Text, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.02).em)
+        }
+        Text("Open Apollo on your PC, go to PIN and type this code. It's only needed once.", color = Xr.TextMuted, fontSize = 16.sp, lineHeight = 24.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)) {
+            (pairing.pin ?: "----").forEach { c ->
+                Box(Modifier.size(width = 84.dp, height = 104.dp).clip(RoundedCornerShape(18.dp)).background(Xr.SurfaceHi), contentAlignment = Alignment.Center) {
+                    Text(c.toString(), color = Xr.Text, fontSize = 56.sp, fontFamily = Xr.Mono)
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.size(10.dp).clip(CircleShape).background(Xr.Warn))
+            Text("Waiting for the PC", color = Xr.TextDim, fontSize = 15.sp)
+        }
+        Box(
+            Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(16.dp)).background(Xr.SurfaceHi).clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) { Text("Cancel", color = Xr.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+    }
+}
+
+@Composable
+private fun Library(state: MoonlightModel.State, pc: MoonlightModel.Pc, model: MoonlightModel, onPlay: (NvApp) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val games = state.apps.filter { query.isBlank() || it.appName.contains(query.trim(), ignoreCase = true) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        SectionLabel(if (state.appsLoaded) "Library · ${state.apps.size} apps" else "Library")
+        Spacer(Modifier.weight(1f))
+        SearchField(query, { query = it }, Modifier.width(360.dp))
+    }
+    if (!state.appsLoaded) {
+        Text("Loading games…", color = Xr.TextDim, fontSize = 17.sp)
+        return
+    }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(5),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        items(games, key = { it.appId }) { game ->
+            GameTile(pc, game, running = game.appId == pc.runningGameId, model = model) { onPlay(game) }
+        }
+    }
+}
+
+@Composable
+private fun GameTile(pc: MoonlightModel.Pc, game: NvApp, running: Boolean, model: MoonlightModel, onClick: () -> Unit) {
+    val art by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, pc.uuid, game.appId) { value = model.boxArt(pc, game) }
+    Column(
+        Modifier.fillMaxWidth().clickable(onClick = onClick),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(18.dp)).background(if (running) Xr.SurfaceHi else Xr.Surface)
+                .border(if (running) 2.dp else 1.dp, if (running) Xr.Accent else Xr.Line, RoundedCornerShape(18.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = art
+            if (bmp != null) {
+                Image(bmp, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                Text(initials(game.appName), color = if (running) Xr.Accent else Xr.TextDim, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
+            }
+            if (running) {
+                Text(
+                    "Running", color = Xr.OnAccent, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp).clip(RoundedCornerShape(999.dp)).background(Xr.Good).padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        Text(game.appName, color = Xr.Text, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 19.sp)
+    }
+}
+
+private fun initials(name: String) = name.split(' ', ':', '-').filter { it.isNotBlank() }.take(2).joinToString("") { it.first().uppercase() }
+
+@Composable
+private fun SearchField(value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier.height(46.dp).clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(Icons.Filled.Search, null, Modifier.size(20.dp), tint = Xr.TextDim)
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Text("Search games", color = Xr.TextDim, fontSize = 16.sp)
+            BasicTextField(
+                value = value, onValueChange = onChange, singleLine = true,
+                textStyle = TextStyle(color = Xr.Text, fontSize = 16.sp),
+                cursorBrush = SolidColor(Xr.Accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            Box(Modifier.size(32.dp).clip(CircleShape).clickable { onChange("") }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Close, "Clear", Modifier.size(16.dp), tint = Xr.TextDim)
+            }
+        }
+    }
+}

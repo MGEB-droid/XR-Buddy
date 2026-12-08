@@ -1,0 +1,43 @@
+# Android / Gradle
+.gradle/
+**/build/
+.cxx/
+.kotlin/
+local.properties
+captures/
+*.apk
+*.aab
+*.hprof
+*.log
+__pycache__/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Signing
+*.jks
+*.keystore
+keystore.properties
+
+# Qualcomm's QNN runtime: the user supplies it in Settings; never committed or bundled
+qnn-runtime-*.aar
+libQnn*.so
+
+# Proprietary VITURE SDK, optional and never committed: for a build with it, copy libglasses.so to
+# glasses-sdk/src/main/jniLibs/arm64-v8a/ and the SDK's include/*.h to glasses-sdk/src/main/cpp/include/.
+VITURE_XR_Glasses_SDK_for_Android/
+**/jniLibs/**/*.so
+glasses-sdk/src/main/cpp/include/
+
+# Local assistant state, except the skills link (a symlink to .github/skills)
+.claude/*
+!.claude/skills
+
+# Depth models are third-party or large; never commit them (see docs/SPACEWALKER-3D-NOTES.md), except
+# the bundled one, which is stored with Git LFS (.gitattributes)
+*.tflite
+!app/src/main/assets/models/*.tflite

@@ -1,0 +1,100 @@
+# Design notes
+
+What XR Buddy is built on, the rules it follows, and the platform facts (HyperOS 3 / Android 16 on a
+POCO F8 Ultra, VITURE Beast firmware 20.0.01.026) that shaped them. Verified on the device unless
+marked otherwise. SDK details live in [SDK-NOTES.md](SDK-NOTES.md) and the firmware probe results
+in [SDK-VERIFICATION.md](SDK-VERIFICATION.md).
+
+## Mechanisms
+
+Everything the app does reduces to five mechanisms. Four need the shell uid (Shizuku); only one
+touches the VITURE SDK.
+
+| Need | Mechanism | Privilege |
+|---|---|---|
+| Any app on the glasses | The glasses are a second logical display that hosts tasks: `am start --display N` (shell) or `ActivityOptions.setLaunchDisplayId` (our own activities) | shell for other apps |
+| Correct layout on the glasses | `wm density -d N`, `wm set-ignore-orientation-request -d N` | shell |
+| Phone as trackpad | Gestures become mouse `MotionEvent`s injected with `displayId = N` through `InputManagerGlobal.injectInputEvent` | shell (`INJECT_EVENTS`) |
+| Phone dark, glasses on | `SurfaceControl.setDisplayPowerMode(internalPanel, OFF)`; the keyguard is never engaged | shell |
+| Head tracking, size, tint, canvas | Beast native-mode features over USB through libglasses | USB permission only |
+
+Consequence: the glasses must be an **extended** display, never a mirror. With a mirror the trackpad
+would appear on the glasses and injected events would land on our own window.
+
+## Modules
+
+```
+app          Phone UI (Compose), SessionManager state machine, Glasses Home launcher on the glasses,
+             trackpad, lock mode, calls, SBS player, foreground service, diagnostics
+shell        Shizuku UserService (uid 2000): exec, input injection per display, panel power. AIDL kept small.
+glasses-sdk  JNI over libglasses 2.4.0: lifecycle, native-mode controls, state callbacks, raw IMU, log hook
+```
+
+Session state machine: `Idle → Starting → Active → Restoring → Idle`, plus `Error`. Starting waits
+for Shizuku, configures the display (journaled), puts the Beast in standard mode, launches Glasses
+Home, raises the foreground service, builds the pointer and cursor overlay.
+
+## Rules
+
+- **Everything privileged goes through the one Shizuku service.** The app never calls hidden APIs.
+- **Every change is journaled and reversible.** Display density and orientation are written to a
+  persisted journal before they change, and restored on stop, on the next start after a crash, or
+  when a stale journal is found with Shizuku available.
+- **Lock mode is fail-safe.** The panel is powered off through SurfaceControl, never the keyguard
+  (the keyguard flickers the glasses). Unlock on: hold Volume Down, three fingers for 4 s, glasses
+  unplugged, battery ≤ 10 %, glasses taken off (wear sensor), trackpad leaving the foreground, and
+  the Shizuku service dying.
+- **Glasses Home stays resident on the glasses display.** Without a task there HyperOS mirrors the
+  phone (or shows black with the desktop-mode setting). It relaunches itself if closed.
+- **One libglasses handle, one connection.** The USB permission broadcast can fire twice for one
+  grant; a second `create()` breaks the first session.
+- **The USB control link is held while a session is active** (default; Settings › Advanced). State
+  callbacks (buttons, wear sensor) only arrive while it is open. Audio was verified unaffected.
+- **Pointer model.** Trackpad deltas → absolute position in glasses coordinates → injected mouse
+  events; the system cursor never moves for injected events, so a small overlay draws our own.
+
+## HyperOS and Android facts that matter
+
+- `am start --display 2` hosts third-party tasks on the glasses with stock settings.
+- HyperOS forces 480 dpi on the glasses; the app sets 240 for a 1280×800 dp layout.
+- The keyguard presentation fights the HyperOS mirror on the glasses: lock mode never locks the phone.
+- A display mode change on the glasses is a DisplayPort hot-plug: tasks on display 2 migrate to the
+  phone, so apps are placed with a fresh task or after a force-stop.
+- After a hot-plug HyperOS re-adds the external display **disabled**, pending a mirroring
+  confirmation (`enable_waiting_confirmation_before_mirroring`). A disabled display is invisible to
+  apps. The foreground service stays up while the glasses are on USB so the process is never cached
+  (Android 16 defers display events to cached processes), and the shell runs
+  `cmd display enable-display <id>` if the display does not come back by itself. Each such run is
+  recorded with what `dumpsys display` said about the display just before (listed but disabled, not
+  listed, listed and enabled): the diag check `recovery` and the device report show the tally.
+- When the phone sleeps, Android turns the external display off too. Lock mode exists for that.
+- `KEYCODE_APP_SWITCH` always opens Recents on the phone; the running-apps overlay is our own.
+- The IME does not appear on the glasses by default; text is typed on the phone and injected.
+- Freeform windows on the glasses are rendered scaled down like HyperOS mini windows, and the
+  desktop-mode setting breaks the trackpad. Multi-window is **parked**; UltraWide is offered instead.
+- Android removes an app's accessibility service from the enabled list on force-stop (HyperOS
+  force-stops apps swiped from recents) and flags it crashed when the process dies. The volume-key
+  filter is repaired through the shell when a session starts and before every lock.
+- The Beast firmware applies a display-mode command 2–3 s after acknowledging it; reads must poll.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Privilege | Shizuku only, no root |
+| Architecture | Extended display with a resident Glasses Home |
+| Glasses mode | Native mode, on-glasses 3DoF; 1920×1200 @120 Hz by default, UltraWide / 3D SBS as canvases |
+| Unlock trigger | Hold Volume Down (accessibility key filter), three-finger hold as fallback |
+| Cursor | Own overlay; UHID mouse remains possible |
+| Multi-window | Parked (HyperOS scaling); a compositor with host IMU is not planned |
+| Not planned | AI 2D→3D, browser shortcuts, Remote Stream, notification mirroring |
+
+## Debugging
+
+- Diagnostics › Glasses SDK checks on the phone, or the debug-only `DiagReceiver` over adb
+  (commands listed in [SDK-VERIFICATION.md](SDK-VERIFICATION.md)); results in the debug build's log (`adb logcat -s XrBuddy`, see [BUILDING.md](BUILDING.md)).
+- Beast native-mode protocol ids seen in logs: 0x0140 set native mode, 0x3140 get native mode, 0x0142
+  set native display mode, 0x0143 set native DoF, 0x0130 recenter, 0x3122 get brightness, 0x3201 get
+  volume, 0x3330 get film.
+- Design mockups of the chosen "Calm cockpit" direction are in `docs/design/` (`Main.dc.html`,
+  `Cockpit*.dc.html`); palette and shared controls in `app/.../ui/theme/XrTheme.kt`.

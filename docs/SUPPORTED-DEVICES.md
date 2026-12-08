@@ -1,0 +1,55 @@
+# Supported devices
+
+XR Buddy is built and verified on a **VITURE Beast** and a **POCO F8 Ultra** (Android 16 with HyperOS 3, and Android 17 with HyperOS 4).
+It is meant to work with other Android phones and other USB-C display glasses; what can't work on a
+given pair is greyed out in the app with the reason. Everything outside the reference devices is
+**untested** until someone reports back (Diagnostics › Copy device report). How changes for other
+hardware are checked: [TESTING-OTHER-DEVICES.md](TESTING-OTHER-DEVICES.md).
+
+## Phones
+
+On **Android 17** an external display can host apps only on phones that support desktop mode;
+elsewhere (HyperOS 4 on the POCO F8 Ultra) it mirrors the phone. XR Buddy then runs every session
+on a virtual display of the glasses' size and shows it on the glasses through an overlay window.
+This is automatic; the diag `workdisplay:on|off|auto` forces it either way.
+
+Needs Android 15 or later (arm64), USB-C video output (DisplayPort alt mode), and Shizuku.
+
+| | Reference (Xiaomi / HyperOS) | Other phones |
+|---|---|---|
+| Session, Glasses Home, trackpad, Moonlight, HUD | Verified | Expected |
+| Running apps on the glasses | Verified | Expected; every home-screen app is left out of the list |
+| Xiaomi Recents on the glasses (experiment) | Verified | Greyed (Xiaomi only) |
+| Lock mode (phone panel off) | Verified | Not guaranteed: falls back to a black overlay if the panel can't be powered off |
+| AI 3D (depth model) | GPU, ~14–30 ms per map | Measured on first use; greyed when only the CPU can run it (over 100 ms) |
+| AI 3D on the NPU (Qualcomm runtime supplied by the user) | Verified: 16–19 ms per map (SM8850, Hexagon v81) | Snapdragon 8 Gen 1 to 8 Elite Gen 5 expected; greyed with the reason on other chips |
+| 3840-wide output for 3D | Verified | Some phones only mirror their own screen; then 3D can't work |
+
+Also tested with the VITURE Beast: **Samsung Galaxy Tab S8** (SM-X700, Snapdragon 8 Gen 1, One UI,
+Android 15). Guided setup, session, Glasses Home, trackpad, every display mode, SBS player, camera
+peek and lock mode work; the regression smoke test passes. The depth model takes ~94 ms (3D) and
+~34 ms (3D Game) on its GPU. DeX did not take over the glasses display. Pixel's desktop mode is
+untried.
+
+## Glasses
+
+| | VITURE Beast | Other VITURE (same SDK) | Other USB-C glasses (XREAL, RayNeo, Rokid, INMO…) |
+|---|---|---|---|
+| Recognised on plug-in | Yes | Yes | By product name (unverified names) or after "Use as XR glasses" |
+| Session, Home, trackpad, Moonlight, HUD | Yes | Expected | Expected |
+| Switch Standard / Wide / 3D from the app | Yes | Expected (modes the firmware takes) | No: use the glasses' buttons; the app follows |
+| SBS video, 3D desktop, 3D Game | Yes | Expected | When the glasses output 3840-wide side-by-side |
+| 120 Hz | Yes | Model-dependent | Set on the glasses |
+| Head tracking, recenter, size, distance, side mode | Yes | Model-dependent | Greyed |
+| Brightness, volume, lens tint | Yes | Expected | Greyed (glasses' buttons) |
+| Unlock when the glasses come off | Yes | If they have a wear sensor | Greyed |
+| Camera peek | Yes | No | No |
+
+VITURE glasses are driven by XR Buddy's own protocol ([VITURE-PROTOCOL.md](VITURE-PROTOCOL.md)): the
+Beast is verified, and the Pro 2, One, Lite, Pro, Luma, Luma Pro and Luma Cyber are implemented but
+untested. The Luma Ultra needs a build that includes VITURE's SDK; release builds treat it as
+display-only glasses (how to build with the SDK, and the per-model table:
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
+
+A display that is not recognised is never taken over: the phone asks whether it is XR glasses.
+A 3840-wide output is taken as side-by-side 3D unless the glasses are known to mean ultrawide.

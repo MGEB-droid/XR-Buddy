@@ -1,0 +1,655 @@
+package dev.nargarnd.xrbuddy.media
+
+import android.app.ActivityOptions
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.OpenableColumns
+import android.view.Surface
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.media.depth.DepthEngine
+import dev.nargarnd.xrbuddy.session.SessionManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.concurrent.thread
+
+/**
+ * Side-by-side video on the glasses. One ExoPlayer lives here, in the app process: the phone UI
+ * is the remote (pick a file, play/pause, seek, stop) and [SbsPlayerActivity] on the glasses is
+ * only the screen. The flow is: switch the canvas to 3D SBS (display re-plug, the session
+ * restarts), launch the player activity on the glasses once the session is back, and switch the
+ * canvas back when playback ends or is stopped.
+ *
+ * Geometry: in the 3D SBS canvas the left half of the 3840-wide display goes to the left eye.
+ * [StereoView] draws each eye's part of the source into its own half, letterboxed to that eye's
+ * true aspect ratio, which [stereoFrame] works out: a full-SBS/TB file uses its halves as they are,
+ * a half-SBS/TB file (both views squeezed into a normal frame) is unsqueezed back to the frame's
+ * own aspect, and a 2D file is shown whole in both eyes. HDR10/HLG files are tone mapped there too.
+ *
+ * Immersive 3D ("AI 3D") turns a 2D file into stereo: while that format is chosen a [DepthEngine]
+ * runs a monocular depth model on the frames and [StereoView] synthesizes the two eye views from
+ * it. The model ships in the APK ([DepthEngine.BUNDLED]).
+ */
+class SbsSession(private val app: XrBuddyApp) {
+
+    private companion object {
+        const val MAX_RECENT = 12
+        const val RESUME_MIN_MS = 5_000L
+        const val END_MARGIN_MS = 10_000L
+    }
+
+    enum class Format(val label: String) { Auto("Auto"), Full("Full"), Half("Half"), TopBottom("T-B"), Mono("2D"), Immersive("AI 3D") }
+
+    /** Immersive 3D depth strength: how far (fraction of the picture width) the nearest and farthest points move in each eye. */
+    enum class Strength(val label: String, val shift: Float) { Weak("Weak", 0.004f), Medium("Medium", 0.007f), Strong("Strong", 0.011f) }
+
+    sealed interface State {
+        data object Idle : State
+        data class Preparing(val step: String) : State
+        data class Playing(
+            val title: String,
+            val positionMs: Long,
+            val durationMs: Long,
+            val paused: Boolean,
+            val videoWidth: Int,
+            val videoHeight: Int,
+            /** Null until the video size is known. */
+            val frame: StereoFrame?,
+        ) : State
+        data object Restoring : State
+    }
+
+    /** A video opened from XR Buddy, newest first in [recent]; [positionMs] is where it was left (= duration when watched). */
+    data class Recent(val uri: Uri, val title: String, val durationMs: Long = 0, val positionMs: Long = 0) {
+        val watched get() = durationMs > 0 && positionMs >= durationMs - minOf(END_MARGIN_MS, durationMs / 20)
+        /** Where playback starts: where it was left, unless that is the very start or the end. */
+        val resumeAtMs get() = if (positionMs >= RESUME_MIN_MS && !watched) positionMs else 0L
+    }
+
+    private val prefs = app.getSharedPreferences("sbs", Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val log: (String) -> Unit = app.log::log
+
+    private val _state = MutableStateFlow<State>(State.Idle)
+    val state: StateFlow<State> = _state
+
+    private val _lastUri = MutableStateFlow(prefs.getString("uri", null)?.let(Uri::parse))
+    val lastUri: StateFlow<Uri?> = _lastUri
+    private val _lastTitle = MutableStateFlow(prefs.getString("title", "") ?: "")
+    val lastTitle: StateFlow<String> = _lastTitle
+    private val _format = MutableStateFlow(prefs.getString("format", null)?.let { n -> Format.entries.firstOrNull { it.name == n } } ?: Format.Auto)
+    val format: StateFlow<Format> = _format
+    private val _autoRevert = MutableStateFlow(prefs.getBoolean("autoRevert", true))
+    val autoRevert: StateFlow<Boolean> = _autoRevert
+    private val _zoom = MutableStateFlow(prefs.getFloat("zoom", 1f))
+    val zoom: StateFlow<Float> = _zoom
+    private val _recent = MutableStateFlow(loadRecent())
+    val recent: StateFlow<List<Recent>> = _recent
+    private val thumbs = HashMap<Uri, Bitmap>()
+    private val _strength = MutableStateFlow(prefs.getString("strength", null)?.let { n -> Strength.entries.firstOrNull { it.name == n } } ?: Strength.Medium)
+    val strength: StateFlow<Strength> = _strength
+
+    /** The running depth engine while Immersive 3D is playing, for [StereoView]. */
+    private val _depth = MutableStateFlow<DepthEngine?>(null)
+    val depth: StateFlow<DepthEngine?> = _depth
+
+    /** Main thread only. */
+    var player: ExoPlayer? = null
+        private set
+    private var title = ""
+    /** The file in [player], for saving where it was left. */
+    private var playingUri: Uri? = null
+    private var videoSize: VideoSize = VideoSize.UNKNOWN
+    private var hdr = HdrTransfer.None
+    private var peakNits = 1000f
+    private var revertTo: Canvas? = null
+
+    /**
+     * Android 17+: the display mode (3D desktop, 3D Game, HUD) left for the film, restored after it.
+     * There the player can't open on the glasses display above the desktop's renderer; it opens on
+     * the plain work display instead, so the session goes to Standard for the film.
+     */
+    private var restoreMode: SessionManager.DisplayMode? = null
+
+    /**
+     * Android 17+: the 3D desktop setting was held off for the film. It means "a 3D desktop whenever
+     * the glasses are in 3D SBS", so with the glasses on another canvas (switched with their own
+     * buttons) the film's switch to 3D SBS would have started a 3D desktop under the player.
+     */
+    private var restoreDesktopSetting = false
+    private var launchJob: Job? = null
+    private var tickerJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    fun setFormat(f: Format) { _format.value = f; prefs.edit().putString("format", f.name).apply(); updateDepth(); publishPlaying() }
+    fun setStrength(s: Strength) { _strength.value = s; prefs.edit().putString("strength", s.name).apply(); publishPlaying() }
+
+    /** Debug (DiagReceiver): show the depth map instead of the picture in Immersive 3D. */
+    var showDepth = false
+        set(value) { field = value; publishPlaying() }
+
+    /** Starts the depth engine when Immersive 3D is wanted during playback, stops it otherwise. */
+    private fun updateDepth() {
+        val want = player != null && _format.value == Format.Immersive
+        if (want && _depth.value == null) {
+            _depth.value = DepthEngine.open(app, log)
+        } else if (!want) {
+            _depth.value?.close()
+            _depth.value = null
+        }
+    }
+    fun setAutoRevert(on: Boolean) { _autoRevert.value = on; prefs.edit().putBoolean("autoRevert", on).apply() }
+
+    /** 1.0 (whole picture) to 2.0; crops into the picture inside each eye. */
+    fun setZoom(z: Float) {
+        val v = (Math.round(z.coerceIn(1f, 2f) * 10f) / 10f)
+        _zoom.value = v
+        prefs.edit().putFloat("zoom", v).apply()
+        publishPlaying()
+    }
+
+    /** From the document picker: keeps read access across restarts and remembers the file. */
+    fun remember(uri: Uri) {
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val name = displayName(uri)
+        _lastUri.value = uri
+        _lastTitle.value = name
+        prefs.edit().putString("uri", uri.toString()).putString("title", name).apply()
+        val old = _recent.value.firstOrNull { it.uri == uri }
+        val list = listOf(old?.copy(title = name) ?: Recent(uri, name)) + _recent.value.filter { it.uri != uri }
+        list.drop(MAX_RECENT).forEach(::release)
+        saveRecent(list.take(MAX_RECENT))
+        log("SBS: chose $name")
+    }
+
+    /**
+     * From the change-video sheet: remembers [uri] and, while a film plays, plays [uri] in its place
+     * (same player, the glasses stay in 3D SBS). Idle, it only becomes the video to play.
+     */
+    fun choose(uri: Uri) {
+        remember(uri)
+        val p = player ?: return
+        if (uri == playingUri) return
+        savePosition()
+        log("SBS: switching to ${_lastTitle.value}")
+        title = _lastTitle.value
+        playingUri = uri
+        videoSize = VideoSize.UNKNOWN
+        hdr = HdrTransfer.None
+        peakNits = 1000f
+        p.setMediaItem(MediaItem.fromUri(uri), _recent.value.firstOrNull { it.uri == uri }?.resumeAtMs ?: 0L)
+        p.prepare()
+        _depth.value?.reset()
+        publishPlaying()
+    }
+
+    /** Drops [uri] from the recent list and gives back its read permission. */
+    fun forget(uri: Uri) {
+        _recent.value.firstOrNull { it.uri == uri }?.let(::release)
+        saveRecent(_recent.value.filter { it.uri != uri })
+        if (_lastUri.value == uri) {
+            val next = _recent.value.firstOrNull()
+            _lastUri.value = next?.uri
+            _lastTitle.value = next?.title ?: ""
+            prefs.edit().putString("uri", next?.uri?.toString()).putString("title", next?.title ?: "").apply()
+        }
+    }
+
+    /**
+     * For the change-video sheet: drops files that can no longer be read (moved, deleted, permission
+     * gone) and fills in missing durations. Slow (opens each file); call off the main thread's hot path.
+     */
+    suspend fun refreshRecent() {
+        val checked = withContext(Dispatchers.IO) {
+            _recent.value.mapNotNull { r ->
+                val ok = runCatching { app.contentResolver.openFileDescriptor(r.uri, "r")?.use { true } ?: false }.getOrDefault(false)
+                when {
+                    !ok -> null
+                    r.durationMs > 0 -> r
+                    else -> r.copy(durationMs = metaDuration(r.uri))
+                }
+            }
+        }
+        val gone = _recent.value.filter { r -> checked.none { it.uri == r.uri } }
+        if (gone.isNotEmpty()) log("SBS: ${gone.size} recent video(s) no longer readable; dropped")
+        gone.forEach { forget(it.uri) }
+        saveRecent(_recent.value.map { r -> checked.firstOrNull { it.uri == r.uri } ?: r })
+    }
+
+    /** A small frame of [uri] for the player card and the sheet (memory, then disk cache, then the file). */
+    suspend fun thumbnail(uri: Uri): Bitmap? {
+        thumbs[uri]?.let { return it }
+        val bmp = withContext(Dispatchers.IO) {
+            val file = File(app.cacheDir, "sbs-thumbs/${uri.toString().hashCode().toUInt().toString(16)}.jpg")
+            file.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } ?: runCatching {
+                MediaMetadataRetriever().use { r ->
+                    r.setDataSource(app, uri)
+                    val durUs = (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000
+                    r.getScaledFrameAtTime(durUs / 10, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 180)
+                }
+            }.getOrNull()?.also { b ->
+                runCatching { file.parentFile?.mkdirs(); file.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } }
+            }
+        } ?: return null
+        thumbs[uri] = bmp
+        return bmp
+    }
+
+    private fun metaDuration(uri: Uri): Long = runCatching {
+        MediaMetadataRetriever().use { r ->
+            r.setDataSource(app, uri)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        }
+    }.getOrDefault(0L)
+
+    private fun release(r: Recent) {
+        if (r.uri.scheme == "content") runCatching { app.contentResolver.releasePersistableUriPermission(r.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        thumbs.remove(r.uri)
+        File(app.cacheDir, "sbs-thumbs/${r.uri.toString().hashCode().toUInt().toString(16)}.jpg").delete()
+    }
+
+    /** Stores where the playing file was left, for resuming it and for the sheet's progress bars. */
+    private fun savePosition() {
+        val p = player ?: return
+        val uri = playingUri ?: return
+        val dur = p.duration.takeIf { it > 0 } ?: return
+        val pos = if (p.playbackState == Player.STATE_ENDED) dur else p.currentPosition.coerceIn(0L, dur)
+        saveRecent(_recent.value.map { if (it.uri == uri) it.copy(durationMs = dur, positionMs = pos) else it })
+    }
+
+    private fun loadRecent(): List<Recent> {
+        val json = prefs.getString("recent", null)
+        if (json == null) {
+            // Before the list: only the last file was kept.
+            val uri = prefs.getString("uri", null)?.let(Uri::parse) ?: return emptyList()
+            return listOf(Recent(uri, prefs.getString("title", "") ?: ""))
+        }
+        return runCatching {
+            val a = JSONArray(json)
+            (0 until a.length()).map { i ->
+                val o = a.getJSONObject(i)
+                Recent(Uri.parse(o.getString("uri")), o.optString("title"), o.optLong("duration"), o.optLong("position"))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveRecent(list: List<Recent>) {
+        _recent.value = list
+        val a = JSONArray()
+        list.forEach { a.put(JSONObject().put("uri", it.uri.toString()).put("title", it.title).put("duration", it.durationMs).put("position", it.positionMs)) }
+        prefs.edit().putString("recent", a.toString()).apply()
+    }
+
+    private fun displayName(uri: Uri): String {
+        if (uri.scheme == "file") return uri.lastPathSegment ?: uri.toString()
+        return runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
+    }
+
+    /** Starts the whole flow for [uri] (default: the remembered file). */
+    fun start(uri: Uri? = _lastUri.value) {
+        if (uri == null) { log("SBS: no video chosen"); return }
+        if (_state.value !is State.Idle) { log("SBS: already ${_state.value::class.simpleName}"); return }
+        if (uri != _lastUri.value) remember(uri)
+        createPlayer(uri)
+        launchJob?.cancel()
+        if (app.session.state.value is SessionManager.State.Starting) {
+            // Whether the session comes up as a 3D desktop or HUD is decided as it starts: wait for it.
+            _state.value = State.Preparing("waiting for the session")
+            launchJob = scope.launch {
+                withTimeoutOrNull(20_000) { app.session.state.first { it !is SessionManager.State.Starting } }
+                begin()
+            }
+        } else {
+            begin()
+        }
+    }
+
+    /** The rest of [start], once the session is not starting: leave a desktop, switch the canvas, open the player. */
+    private fun begin() {
+        val active = app.session.state.value as? SessionManager.State.Active
+        val settings = app.session.settings.value
+        val now = app.glasses.currentCanvas ?: settings.canvas
+        val overlayOnly = !app.session.glassesHostApps()
+        val leaveDesktop = overlayOnly && active?.desktop3d == true
+        restoreMode = if (leaveDesktop) app.session.displayMode() else null
+        // A plain session with the 3D desktop setting on: the switch to 3D SBS would start a 3D desktop.
+        restoreDesktopSetting = overlayOnly && !leaveDesktop && settings.desktop3d && now != Canvas.Sbs3D
+        if (restoreDesktopSetting) {
+            log("SBS: 3D desktop setting held off for the film")
+            app.session.updateSettings { it.copy(desktop3d = false) }
+        }
+        revertTo = if (now != Canvas.Sbs3D && !leaveDesktop) now else null
+        if (leaveDesktop) {
+            _state.value = State.Preparing("leaving the ${restoreMode?.label} for the film")
+        } else if (now != Canvas.Sbs3D) {
+            _state.value = State.Preparing("switching the glasses to 3D SBS")
+            app.glasses.setCanvas(Canvas.Sbs3D)
+        } else {
+            _state.value = State.Preparing("opening the player on the glasses")
+        }
+        launchJob = scope.launch {
+            if (leaveDesktop) {
+                log("SBS: ${restoreMode?.label} can't stay under the player on this Android; Standard for the film")
+                app.session.setDisplayMode(SessionManager.DisplayMode.Standard)
+                val plain = withTimeoutOrNull(45_000) {
+                    app.session.state.first { it is SessionManager.State.Active && it.plainWork }
+                }
+                if (plain == null) { log("SBS: the session did not come back in Standard; giving up"); stop(); return@launch }
+                _state.value = State.Preparing("switching the glasses to 3D SBS")
+                app.glasses.setCanvas(Canvas.Sbs3D)
+            }
+            val display = withTimeoutOrNull(45_000) {
+                combine(app.session.state, app.displays.display) { s, d ->
+                    // Android 17+: only a plain session will do (a 3D desktop on UltraWide is 3840 wide too).
+                    if (s is SessionManager.State.Active && d != null && d.width >= 3840 && (!overlayOnly || s.plainWork)) d else null
+                }.first { it != null }
+            }
+            if (display == null) {
+                log("SBS: the glasses did not come back in 3D SBS; giving up")
+                stop()
+                return@launch
+            }
+            delay(800) // let Glasses Home settle on the new display before we cover it
+            _state.value = State.Preparing("opening the player on the glasses")
+            // Android 17+: on the virtual work display that the glasses show, not on the glasses display.
+            val active = app.session.state.value as? SessionManager.State.Active
+            launchPlayer(active?.let { app.session.appsDisplayId(it) } ?: display.displayId)
+        }
+    }
+
+    /**
+     * Debug only (DiagReceiver): plays [uri] on [displayId] without touching the glasses or the
+     * canvas, e.g. on a simulated `overlay_display_devices` display while the glasses are unplugged.
+     */
+    fun preview(uri: Uri, displayId: Int) {
+        if (_state.value !is State.Idle) { log("SBS: already ${_state.value::class.simpleName}"); return }
+        createPlayer(uri)
+        revertTo = null
+        _state.value = State.Preparing("opening the player on display $displayId")
+        launchPlayer(displayId)
+    }
+
+    private fun createPlayer(uri: Uri) {
+        title = if (uri == _lastUri.value) _lastTitle.value.ifEmpty { displayName(uri) } else displayName(uri)
+        videoSize = VideoSize.UNKNOWN
+        hdr = HdrTransfer.None
+        peakNits = 1000f
+        player?.release()
+        playingUri = uri
+        val resumeAt = _recent.value.firstOrNull { it.uri == uri }?.resumeAtMs ?: 0L
+        if (resumeAt > 0) log("SBS: resuming at ${resumeAt / 1000} s")
+        player = ExoPlayer.Builder(app).build().apply {
+            setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            addListener(listener)
+            setMediaItem(MediaItem.fromUri(uri), resumeAt)
+            playWhenReady = false // starts when the glasses surface is attached
+            prepare()
+        }
+        updateDepth()
+    }
+
+    /** The session restarted under a playing video and put Glasses Home on top; bring the player back. */
+    fun bringToFront(displayId: Int) {
+        if (player == null || SbsPlayerActivity.current == null) return
+        log("SBS: session restarted under the player; bringing it back to the front")
+        launchPlayer(displayId)
+    }
+
+    private fun launchPlayer(displayId: Int) {
+        val intent = Intent(app, SbsPlayerActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+        try {
+            app.startActivity(intent, options.toBundle())
+        } catch (t: Throwable) {
+            log("SBS: startActivity on display $displayId failed (${t.message}); falling back to shell")
+            thread(name = "launch-sbs") {
+                app.shell.service?.exec("am start -W --display $displayId -f 0x10000000 -n ${app.packageName}/${SbsPlayerActivity::class.java.name}")
+            }
+        }
+    }
+
+    /** The glasses activity hands us its surface; playback starts here. */
+    fun attachSurface(surface: Surface) {
+        val p = player ?: return
+        p.setVideoSurface(surface)
+        p.playWhenReady = true
+        acquireWakeLock()
+        publishPlaying()
+        tickerJob?.cancel()
+        tickerJob = scope.launch { while (isActive) { publishPlaying(); delay(500) } }
+    }
+
+    fun detachSurface(surface: Surface) { player?.clearVideoSurface(surface) }
+
+    /** How [StereoView] should draw the current file with the chosen format, or null before the size is known. */
+    private fun stereoFrame(size: VideoSize): StereoFrame? {
+        if (size.width <= 0 || size.height <= 0) return null
+        // Display aspect of the whole frame. Squeezed (half) files either store square pixels or
+        // flag the squeeze as a 2:1 / 1:2 pixel aspect; either way the unsqueezed eye picture has
+        // the frame's storage aspect, so the half cases use [stored] and ignore the pixel aspect.
+        val aspect = size.width * size.pixelWidthHeightRatio / size.height
+        val stored = size.width.toFloat() / size.height
+        val (layout, eyeAspect) = when (_format.value) {
+            // Full SBS packs two whole pictures, so it is very wide; anything else is taken as half SBS.
+            Format.Auto -> if (aspect >= 3f) EyeLayout.SideBySide to aspect / 2f else EyeLayout.SideBySide to stored
+            Format.Full -> EyeLayout.SideBySide to aspect / 2f
+            Format.Half -> EyeLayout.SideBySide to stored
+            // A half of a full TB file is a normal picture; a half that comes out very wide is a squeezed one.
+            Format.TopBottom -> EyeLayout.TopBottom to (if (aspect * 2f > 2.5f) stored else aspect * 2f)
+            Format.Mono, Format.Immersive -> EyeLayout.Mono to aspect
+        }
+        val shift = if (_format.value == Format.Immersive && _depth.value != null) _strength.value.shift else 0f
+        return StereoFrame(layout, eyeAspect, _zoom.value, hdr, peakNits, shift, showDepth)
+    }
+
+    fun togglePause() { player?.let { if (it.isPlaying) it.pause() else it.play(); publishPlaying() } }
+    fun seekTo(ms: Long) {
+        player?.let { it.seekTo(ms.coerceIn(0L, it.duration.coerceAtLeast(0L))); publishPlaying() }
+        _depth.value?.reset()
+    }
+    fun seekBy(ms: Long) {
+        player?.let { it.seekTo((it.currentPosition + ms).coerceIn(0L, it.duration.coerceAtLeast(0L))); publishPlaying() }
+        _depth.value?.reset() // a jump is a scene cut as far as depth smoothing goes
+    }
+
+    private fun publishPlaying() {
+        val p = player ?: return
+        if (_state.value is State.Restoring || _state.value is State.Idle) return
+        if (_state.value is State.Preparing && SbsPlayerActivity.current == null) return
+        _state.value = State.Playing(
+            title = title,
+            positionMs = p.currentPosition.coerceAtLeast(0L),
+            durationMs = p.duration.coerceAtLeast(0L),
+            paused = !p.playWhenReady,
+            videoWidth = videoSize.width,
+            videoHeight = videoSize.height,
+            frame = stereoFrame(videoSize),
+        )
+    }
+
+    /** Ends playback. [revert] false when the display is already gone (unplug) and a canvas change would be pointless. */
+    fun stop(revert: Boolean = true) {
+        launchJob?.cancel(); launchJob = null
+        tickerJob?.cancel(); tickerJob = null
+        releaseWakeLock()
+        savePosition()
+        player?.release(); player = null; playingUri = null
+        updateDepth()
+        SbsPlayerActivity.current?.let { runCatching { it.finishAndRemoveTask() } }
+        val target = revertTo
+        revertTo = null
+        val mode = restoreMode
+        restoreMode = null
+        val desktopSetting = restoreDesktopSetting
+        restoreDesktopSetting = false
+        if (revert && mode != null && _autoRevert.value && app.glasses.usbPresent.value) {
+            _state.value = State.Restoring
+            log("SBS: done; back to ${mode.label}")
+            app.session.setDisplayMode(mode)
+            scope.launch {
+                withTimeoutOrNull(45_000) { app.session.state.first { it is SessionManager.State.Active && it.desktop3d } }
+                _state.value = State.Idle
+            }
+            return
+        }
+        // usbPresent, not the display: during a canvas re-plug the display is briefly gone while the glasses are there.
+        if (revert && target != null && _autoRevert.value && app.glasses.usbPresent.value) {
+            _state.value = State.Restoring
+            log("SBS: done; canvas back to ${target.label}")
+            app.glasses.setCanvas(target)
+            scope.launch {
+                withTimeoutOrNull(45_000) { app.session.state.first { it is SessionManager.State.Active } }
+                if (desktopSetting) restoreDesktopSettingAfterRevert(target)
+                _state.value = State.Idle
+            }
+        } else if (desktopSetting && restoreDesktopSettingNow()) {
+            // A 3D desktop is coming up in 3D SBS: no new film until it is there.
+            _state.value = State.Restoring
+            scope.launch {
+                withTimeoutOrNull(45_000) { app.session.state.first { it is SessionManager.State.Active && it.desktop3d } }
+                _state.value = State.Idle
+            }
+        } else {
+            _state.value = State.Idle
+        }
+    }
+
+    /**
+     * The canvas is on its way back to [target]: turn the 3D desktop setting on again once the glasses
+     * report that canvas (and, for Standard, the display is narrower than 3D SBS again), so a session
+     * restart on the 3D SBS canvas in between can't start a 3D desktop. Should the glasses stay in
+     * 3D SBS, the setting comes back with its 3D desktop, as for any session there.
+     */
+    private suspend fun restoreDesktopSettingAfterRevert(target: Canvas) {
+        val back = withTimeoutOrNull(45_000) {
+            combine(app.session.state, app.displays.display, app.glasses.state) { s, d, g ->
+                val reported = Canvas.of(g.displayMode)
+                s is SessionManager.State.Active && d != null &&
+                    (reported == target || reported == null) && (target != Canvas.Standard || d.width < 3840)
+            }.first { it }
+        }
+        if (back != null) {
+            log("SBS: 3D desktop setting back on")
+            restoreDesktopFlag()
+        } else {
+            restoreDesktopSettingNow()
+        }
+    }
+
+    /**
+     * No canvas revert: the setting comes back as it is, with its 3D desktop if the glasses are in
+     * 3D SBS. True when that 3D desktop is starting.
+     */
+    private fun restoreDesktopSettingNow(): Boolean {
+        val s = app.session.settings.value
+        if (s.hud || s.desktop3d) return false // another mode was picked during the film: it stands
+        val inSbs = (app.glasses.currentCanvas ?: s.canvas) == Canvas.Sbs3D
+        log("SBS: 3D desktop setting back on")
+        if (inSbs && app.session.state.value is SessionManager.State.Active) {
+            app.session.setDesktop3D(true)
+            return true
+        }
+        restoreDesktopFlag()
+        return false
+    }
+
+    /** The setting itself, unless HUD or the 3D desktop was turned on during the film (the two never run together). */
+    private fun restoreDesktopFlag() = app.session.updateSettings { if (it.hud || it.desktop3d) it else it.copy(desktop3d = true) }
+
+    /** The glasses activity went away on its own (display vanished, task closed). */
+    fun onPlayerActivityGone() {
+        if (_state.value is State.Playing || _state.value is State.Preparing) {
+            log("SBS: player left the glasses; stopping")
+            stop(revert = app.glasses.usbPresent.value)
+        }
+    }
+
+    private val listener = object : Player.Listener {
+        override fun onVideoSizeChanged(size: VideoSize) {
+            videoSize = size
+            readHdr()
+            val f = stereoFrame(size)
+            log("SBS: video ${size.width}x${size.height} -> ${f?.layout}, eye aspect ${f?.eyeAspect?.let { "%.2f".format(it) }}, ${hdr.label}" + if (hdr != HdrTransfer.None) " (peak ${peakNits.toInt()} nits)" else "")
+            publishPlaying()
+        }
+        override fun onIsPlayingChanged(isPlaying: Boolean) = publishPlaying()
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) {
+                log("SBS: playback ended")
+                savePosition()
+                if (_autoRevert.value) stop() else player?.pause()
+            }
+        }
+        override fun onPlayerError(error: PlaybackException) {
+            log("SBS: playback error ${error.errorCodeName}: ${error.message}")
+            stop()
+        }
+    }
+
+    /** Transfer and peak luminance of the current video track, for the tone mapper. */
+    private fun readHdr() {
+        val info = player?.videoFormat?.colorInfo
+        hdr = when (info?.colorTransfer) {
+            C.COLOR_TRANSFER_ST2084 -> HdrTransfer.Pq
+            C.COLOR_TRANSFER_HLG -> HdrTransfer.Hlg
+            else -> HdrTransfer.None
+        }
+        peakNits = info?.hdrStaticInfo?.let(::staticInfoPeak) ?: 1000f
+    }
+
+    /**
+     * Peak from CTA-861.3 static metadata as Media3 stores it (little-endian): a type byte, eight
+     * uint16 primaries/white point, then max mastering luminance (offset 17), min mastering,
+     * MaxCLL (offset 21), MaxFALL. MaxCLL is the content's real peak; fall back to the mastering
+     * display's. Values outside a sane range mean the metadata is absent or junk.
+     */
+    private fun staticInfoPeak(b: ByteArray): Float? {
+        if (b.size < 25) return null
+        fun u16(at: Int) = (b[at].toInt() and 0xff) or ((b[at + 1].toInt() and 0xff) shl 8)
+        return listOf(u16(21), u16(17)).firstOrNull { it in 300..10_000 }?.toFloat()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = app.getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "xrbuddy:sbs").also {
+            it.acquire(4 * 60 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+}

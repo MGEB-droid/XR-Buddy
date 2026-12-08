@@ -1,0 +1,97 @@
+# The required field labels below are checked on every issue by .github/workflows/issue-check.yml:
+# rename a label in both places.
+name: Bug report
+description: Something in XR Buddy doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: [Troubleshooting](https://github.com/Nargarnd/XR-Buddy/blob/main/docs/TROUBLESHOOTING.md) covers the common problems, and [Supported devices](https://github.com/Nargarnd/XR-Buddy/blob/main/docs/SUPPORTED-DEVICES.md) says what is expected to work where.
+        Please don't attach screenshots or logs that show personal data (your apps, messages, names).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, in a sentence or two. Quote any message shown on the phone or the glasses.
+      placeholder: After switching to the 3D desktop the glasses stay black and the phone shows "Restoring".
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: From a known state (glasses plugged in, session running…), what you did.
+      placeholder: |
+        1. Plug in the glasses; the session starts in Standard.
+        2. Switch to Wide from the trackpad.
+        3. Switch to 3D desktop.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What should have happened instead.
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone
+      description: Model, Android version and system (HyperOS, One UI, Pixel…).
+      placeholder: POCO F8 Ultra, Android 17, HyperOS 4.0.3
+    validations:
+      required: true
+  - type: input
+    id: glasses
+    attributes:
+      label: Glasses
+      description: Model, and firmware version if you know it (Glasses › All controls).
+      placeholder: VITURE Beast, fw 20.0.01.026
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: XR Buddy version
+      description: The release you installed (the first line of Diagnostics › Copy device report), or the commit you built and whether that build includes VITURE's SDK.
+      placeholder: 0.4.0 release APK
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Display mode
+      description: What the glasses were showing when it happened.
+      options:
+        - Standard
+        - Wide
+        - 3D desktop
+        - 3D Game
+        - HUD
+        - SBS video player
+        - Moonlight stream
+        - No session yet (setup, plugging in)
+        - Not related to a mode
+    validations:
+      required: true
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often
+      options:
+        - Every time
+        - Sometimes
+        - Once so far
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or device report
+      description: |
+        Diagnostics › Copy device report, and if you can, `adb logcat -s XrBuddy` from around the problem. Check it for personal data first.
+      render: text
+    validations:
+      required: false

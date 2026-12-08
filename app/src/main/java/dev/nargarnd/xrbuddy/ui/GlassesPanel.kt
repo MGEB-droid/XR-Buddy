@@ -1,0 +1,315 @@
+package dev.nargarnd.xrbuddy.ui
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import dev.nargarnd.xrbuddy.session.SessionManager
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.media.SbsSession
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.glasses.GlassesController
+import dev.nargarnd.xrbuddy.glasses.Viture
+import dev.nargarnd.xrbuddy.ui.theme.Divider
+import dev.nargarnd.xrbuddy.ui.theme.IconSquare
+import dev.nargarnd.xrbuddy.ui.theme.Pill
+import dev.nargarnd.xrbuddy.ui.theme.QuietButton
+import dev.nargarnd.xrbuddy.ui.theme.SectionLabel
+import dev.nargarnd.xrbuddy.ui.theme.Segmented
+import dev.nargarnd.xrbuddy.ui.theme.ToggleRow
+import dev.nargarnd.xrbuddy.ui.theme.ValueRow
+import dev.nargarnd.xrbuddy.ui.theme.ValueSlider
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import dev.nargarnd.xrbuddy.glasses.GlassesState
+import dev.nargarnd.xrbuddy.glasses.XrGlasses
+import dev.nargarnd.xrbuddy.ui.theme.AvailableWhen
+import kotlin.math.roundToInt
+
+fun sizeName(size: Int) = when (size) {
+    Viture.SIZE_SMALL -> "Small"; Viture.SIZE_MEDIUM -> "Medium"; Viture.SIZE_LARGE -> "Large"
+    Viture.SIZE_EXTRA -> "Extra large"; Viture.SIZE_ULTRA -> "Ultra"; else -> "—"
+}
+
+fun dofName(dof: Int) = when (dof) { Viture.DOF_3 -> "Anchor"; Viture.DOF_SMOOTH_FOLLOW -> "Follow"; Viture.DOF_OFF -> "Off"; else -> "" }
+
+
+/** Preset chips: tap applies, long-press opens Update / Rename / Delete. Shared by the main card and the sheet. */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+fun PresetChips(glasses: XrGlasses, presets: PresetStore, showSave: Boolean = false, onSave: () -> Unit = {}, onRename: (GlassesPreset) -> Unit = {}) {
+    val s by glasses.state.collectAsStateWithLifecycle()
+    val presetList by presets.presets.collectAsStateWithLifecycle()
+    var menuFor by remember { mutableStateOf<String?>(null) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        presetList.forEach { p ->
+            Box {
+                Pill(p.name, selected = matches(p, s), onLongClick = { menuFor = p.name }) { glasses.applyPreset(p) }
+                DropdownMenu(expanded = menuFor == p.name, onDismissRequest = { menuFor = null }) {
+                    DropdownMenuItem(text = { Text("Update with current settings") }, onClick = { presets.put(presets.fromCurrent(p.name, s)); menuFor = null })
+                    DropdownMenuItem(text = { Text("Rename") }, onClick = { onRename(p); menuFor = null })
+                    DropdownMenuItem(text = { Text("Delete") }, onClick = { presets.delete(p.name); menuFor = null })
+                }
+            }
+        }
+        if (showSave) Pill("+ Save current", dashed = true, onClick = onSave)
+    }
+}
+
+/**
+ * A preset reads as active when every value it sets matches the last known glasses values.
+ * Known values survive the idle USB release, so the highlight does not vanish 15 s after a tap.
+ */
+private fun matches(p: GlassesPreset, s: GlassesState): Boolean {
+    var compared = 0
+    fun same(want: Int, have: Int): Boolean {
+        if (want < 0) return true
+        if (have < 0) return false
+        compared++
+        return want == have
+    }
+    return same(p.dof, s.dof) && same(p.brightness, s.brightness) && same(p.film, s.film) &&
+        same(p.size, s.displaySize) && same(p.volume, s.volume) &&
+        (p.distance < 1 || (s.displayDistance >= 1 && p.distance == s.displayDistance).also { if (it) compared++ }) &&
+        same(p.sideMode, s.sideMode) && compared > 0
+}
+
+/**
+ * The glasses controls as a bottom sheet (main screen "All controls", trackpad eye button).
+ * Content scrolls: with the distance slider present the panel is taller than the phone screen.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GlassesSheet(app: XrBuddyApp, onDismiss: () -> Unit) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Xr.Surface) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp).padding(bottom = 24.dp).navigationBarsPadding(),
+        ) {
+            GlassesPanel(app.glasses, app.presets)
+        }
+    }
+}
+
+/**
+ * Settings › 3D and HUD: one 3D depth for the 3D desktop and AI 3D video, and the HUD's look. The
+ * modes themselves are picked with the trackpad's Mode button.
+ */
+@Composable
+fun DepthAndHudControls(app: XrBuddyApp) {
+    val settings by app.session.settings.collectAsStateWithLifecycle()
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("3D depth", color = Xr.Text, fontSize = 15.sp)
+        Segmented(SbsSession.Strength.entries.map { it.ordinal to it.label }, selected = settings.desktopStrength.ordinal) { i ->
+            app.setDepthStrength(SbsSession.Strength.entries[i])
+        }
+        Text("For the 3D desktop and AI 3D video alike.", color = Xr.TextDim, fontSize = 12.sp)
+        Divider()
+        Text("HUD colour", color = Xr.Text, fontSize = 15.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            SessionManager.HUD_COLORS.forEach { (name, argb) ->
+                val selected = settings.hudColor == argb
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape)
+                        .background(Color(argb))
+                        .then(if (selected) Modifier.border(BorderStroke(3.dp, Xr.Text), CircleShape) else Modifier)
+                        .clickable(onClickLabel = name) { app.session.setHudStyle(color = argb) },
+                )
+            }
+        }
+        ValueSlider("Fill", settings.hudFill, 0f..0.3f, 5, { v -> "${(v * 100).toInt()} %" }) { app.session.setHudStyle(fill = it) }
+        ValueSlider("Glow", settings.hudGlow, 0f..1f, 9, { v -> "${(v * 100).toInt()} %" }) { app.session.setHudStyle(glow = it) }
+        ValueSlider("Thick strokes", settings.hudStroke, 0f..1f, 19, { v -> "${(v * 100).roundToInt()} %" }) { app.session.setHudStyle(stroke = it) }
+        Text("How solid headlines and big digits are: 0 % leaves them as outlines.", color = Xr.TextDim, fontSize = 12.sp)
+    }
+}
+
+/**
+ * Full glasses controls: the bottom sheet opened from "All controls" and from the trackpad. What the
+ * glasses show (Standard / Wide / 3D / HUD) is the trackpad's Mode button.
+ */
+@Composable
+fun GlassesPanel(glasses: XrGlasses, presets: PresetStore) {
+    val s by glasses.state.collectAsStateWithLifecycle()
+    val presetList by presets.presets.collectAsStateWithLifecycle()
+    var saveDialog by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<GlassesPreset?>(null) }
+    var editorOpen by remember { mutableStateOf(false) }
+    var sizeMenu by remember { mutableStateOf(false) }
+    val connected = s.phase == GlassesController.Phase.Connected
+    // Controls these glasses don't have are greyed. Display-only glasses have none: one banner says
+    // so and the controls are greyed without repeating it.
+    val caps by glasses.capabilities.collectAsStateWithLifecycle()
+    val name = s.marketName.ifEmpty { "These glasses" }
+    val displayOnly = !(caps.dof || caps.recenter || caps.brightness || caps.volume || caps.dimming || caps.displaySize || caps.displayDistance || caps.sideMode)
+    fun missing(has: Boolean) = if (has) null else "Not available on $name"
+
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text("Glasses", Modifier.weight(1f), color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.02).em)
+            Text(
+                when (s.phase) {
+                    GlassesController.Phase.Connected -> s.marketName.ifEmpty { "Glasses" } + if (s.firmware.isNotEmpty()) " · fw ${s.firmware}" else ""
+                    GlassesController.Phase.WaitingPermission -> "Waiting for USB permission…"
+                    GlassesController.Phase.Connecting -> "Connecting…"
+                    GlassesController.Phase.Error -> "Link error"
+                    GlassesController.Phase.Disconnected -> "Link idle"
+                },
+                color = if (s.phase == GlassesController.Phase.Error) Xr.Bad else Xr.TextDim, fontSize = 13.sp,
+            )
+        }
+        if (displayOnly) {
+            Text("$name are display-only: XR Buddy can't change their settings. Use the buttons on the glasses.", color = Xr.TextMuted, fontSize = 13.sp)
+        }
+        if (!connected) {
+            Text(
+                if (s.phase == GlassesController.Phase.Error && s.lastError.isNotEmpty()) s.lastError
+                else "Values refresh when a control is used; the USB link opens on demand.",
+                color = Xr.TextDim, fontSize = 13.sp,
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("Presets", Modifier.weight(1f))
+                QuietButton("Edit", color = Xr.Accent) { editorOpen = true }
+            }
+            AvailableWhen(missing(caps.dof || caps.brightness), showReason = !displayOnly) {
+                PresetChips(glasses, presets, showSave = true, onSave = { saveDialog = true }, onRename = { renameTarget = it })
+            }
+        }
+
+        if (!caps.dof || s.supportsNativeDof || !connected) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionLabel("Head tracking")
+                AvailableWhen(missing(caps.dof), showReason = !displayOnly) { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Segmented(
+                        listOf(Viture.DOF_3 to "Anchor", Viture.DOF_SMOOTH_FOLLOW to "Follow", Viture.DOF_OFF to "Off"),
+                        selected = s.dof, modifier = Modifier.weight(1f),
+                    ) { glasses.setDof(it) }
+                    IconSquare(Icons.Filled.CenterFocusStrong, "Recenter") { glasses.recenter() }
+                } }
+                if (Canvas.of(s.displayMode) == Canvas.UltraWide) {
+                    Text("UltraWide is Anchor-only. Switch to the Standard canvas for Follow or Off.", color = Xr.TextDim, fontSize = 12.sp)
+                }
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            AvailableWhen(missing(caps.brightness), showReason = !displayOnly) { ValueSlider("Brightness", s.brightness.toFloat(), 0f..Viture.BEAST_BRIGHTNESS_MAX.toFloat(), Viture.BEAST_BRIGHTNESS_MAX - 1,
+                { v -> if (s.brightness < 0) "—" else "${v.toInt()} / ${Viture.BEAST_BRIGHTNESS_MAX}" }) { glasses.setBrightness(it.toInt()) } }
+            AvailableWhen(missing(caps.volume), showReason = !displayOnly) { ValueSlider("Volume", s.volume.toFloat(), 0f..Viture.BEAST_VOLUME_MAX.toFloat(), Viture.BEAST_VOLUME_MAX - 1,
+                { v -> if (s.volume < 0) "—" else "${v.toInt()} / ${Viture.BEAST_VOLUME_MAX}" }) { glasses.setVolume(it.toInt()) } }
+            AvailableWhen(missing(caps.dimming), showReason = !displayOnly) { ValueSlider("Lens tint", s.film.toFloat(), 0f..Viture.BEAST_FILM_STEPS.toFloat(), Viture.BEAST_FILM_STEPS - 1,
+                { v -> if (s.film < 0) "—" else "${v.toInt()} / ${Viture.BEAST_FILM_STEPS}" }) { glasses.setFilmSteps(it.toInt()) } }
+        }
+
+        if (!caps.displaySize || s.supportsNativeDof || !connected) {
+            Column {
+                Divider()
+                AvailableWhen(missing(caps.displaySize), showReason = !displayOnly) { Box {
+                    ValueRow("Screen size", sizeName(s.displaySize), onClick = { sizeMenu = true })
+                    DropdownMenu(expanded = sizeMenu, onDismissRequest = { sizeMenu = false }) {
+                        listOf(Viture.SIZE_SMALL, Viture.SIZE_MEDIUM, Viture.SIZE_LARGE, Viture.SIZE_EXTRA, Viture.SIZE_ULTRA).forEach { size ->
+                            DropdownMenuItem(text = { Text(sizeName(size)) }, onClick = { glasses.setDisplaySize(size); sizeMenu = false })
+                        }
+                    }
+                } }
+                if (s.displayDistance >= 1) {
+                    // 1..10 most likely spans the product page's 1.0–5.5 m in 0.5 m steps (inference, see SDK-VERIFICATION).
+                    ValueSlider("Screen distance", s.displayDistance.toFloat(), 1f..10f, 8, { v -> "${v.toInt()} · ~${"%.1f".format(1.0 + (v.toInt() - 1) * 0.5)} m" }) { glasses.setDisplayDistance(it.toInt()) }
+                }
+                AvailableWhen(missing(caps.sideMode), showReason = !displayOnly) {
+                    ToggleRow("Side mode", s.sideMode == 1, caption = "Image to one side · needs Follow or Off (switches to Follow)") { glasses.setSideMode(it) }
+                }
+            }
+        }
+        if (connected && s.lastError.isNotEmpty()) Text("Last error: ${s.lastError}", color = Xr.Bad, fontSize = 12.sp)
+        Spacer(Modifier.height(4.dp))
+    }
+
+    if (editorOpen) {
+        AlertDialog(
+            onDismissRequest = { editorOpen = false },
+            title = { Text("Edit presets") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    presetList.forEach { p ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(p.name, Modifier.weight(1f))
+                            TextButton(onClick = { presets.put(presets.fromCurrent(p.name, s)) }) { Text("Update") }
+                            TextButton(onClick = { renameTarget = p }) { Text("Rename") }
+                            TextButton(onClick = { presets.delete(p.name) }) { Text("Delete") }
+                        }
+                    }
+                    TextButton(onClick = { presets.resetToDefaults() }) { Text("Restore default presets") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editorOpen = false }) { Text("Done") } },
+        )
+    }
+    if (saveDialog) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { saveDialog = false },
+            title = { Text("Save current settings as preset") },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text("Name") }) },
+            confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { presets.put(presets.fromCurrent(name.trim(), s)); saveDialog = false }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { saveDialog = false }) { Text("Cancel") } },
+        )
+    }
+    renameTarget?.let { target ->
+        var name by remember(target) { mutableStateOf(target.name) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename preset") },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true) },
+            confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { presets.rename(target.name, name.trim()); renameTarget = null }) { Text("Rename") } },
+            dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } },
+        )
+    }
+}

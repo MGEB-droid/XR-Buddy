@@ -1,0 +1,246 @@
+package dev.nargarnd.xrbuddy.moonlight
+
+import android.app.ActivityOptions
+import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.os.Handler
+import android.os.Looper
+import android.view.ViewGroup
+import android.view.WindowManager
+import androidx.activity.ComponentDialog
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.limelight.Game
+import com.limelight.binding.input.GameInputDevice
+import com.limelight.binding.input.KeyboardTranslator
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.session.SessionManager
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import dev.nargarnd.xrbuddy.session.SessionManager.DisplayMode
+import dev.nargarnd.xrbuddy.ui.theme.SectionLabel
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import dev.nargarnd.xrbuddy.ui.theme.XrTheme
+import androidx.compose.ui.draw.alpha
+
+/**
+ * The in-stream menu (design canvas, "Moonlight · In-stream menu"), replacing Artemis' list
+ * dialogs through Game.menuFactory: a side panel over the dimmed stream with what the glasses
+ * show, keys to send, server commands, the stats overlay, and disconnect / quit. A dialog window
+ * rather than a view in the stream's own window: taking focus is what releases the stream's
+ * pointer capture, so the trackpad cursor can click it.
+ */
+class StreamMenu(private val game: Game) : Game.GameMenuCallbacks {
+
+    private var dialog: ComponentDialog? = null
+
+    override fun showMenu(device: GameInputDevice?) {
+        hideMenu()
+        val d = ComponentDialog(game, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen)
+        d.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(AndroidColor.TRANSPARENT))
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+        }
+        d.setContentView(
+            ComposeView(game).apply {
+                setContent { XrTheme { Panel(onClose = ::hideMenu) } }
+            },
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
+        d.setOnDismissListener { if (dialog === d) dialog = null }
+        dialog = d
+        d.show()
+    }
+
+    override fun hideMenu() {
+        dialog?.let { if (it.isShowing) it.dismiss() }
+        dialog = null
+    }
+
+    override fun isMenuOpen() = dialog?.isShowing == true
+
+    /** Closes the menu, then runs [action] once the stream window has focus back (keys need it). */
+    private fun thenInGame(action: () -> Unit) {
+        hideMenu()
+        val handler = Handler(Looper.getMainLooper())
+        fun attempt(tries: Int) {
+            if (game.isFinishing) return
+            if (game.hasWindowFocus() || tries > 100) action() else handler.postDelayed({ attempt(tries + 1) }, 10)
+        }
+        attempt(0)
+    }
+
+    /**
+     * A new display mode re-plugs or replaces the display the stream is on (the 3D desktop is a
+     * virtual display; the canvas change restarts the glasses display), and the stream's task would
+     * end up on the phone. So: close the stream (the game keeps running on the PC), switch, and
+     * once the session is back reconnect with the same launch intent on its new work display.
+     */
+    private fun switchMode(app: XrBuddyApp, mode: DisplayMode) {
+        val session = app.session
+        if (mode == session.displayMode()) return
+        val relaunch = Intent(game.intent).setClass(game, Game::class.java).apply { flags = 0 }
+        app.log.log("Moonlight: ${mode.label} during a stream; reconnecting on the new display")
+        hideMenu()
+        game.finishAffinity()
+        session.setDisplayMode(mode)
+        MainScope().launch {
+            // The switch takes the session down first (unless the mode needs no restart).
+            withTimeoutOrNull(5_000) { session.state.first { it !is SessionManager.State.Active } }
+            val active = withTimeoutOrNull(30_000) { session.state.first { it is SessionManager.State.Active } } as? SessionManager.State.Active
+            if (active == null) { app.log.log("Moonlight: no session after the mode switch; not reconnecting"); return@launch }
+            // Glasses Home is opened on the new display as the session starts; land on top of it.
+            delay(1_500)
+            val library = Intent(app, MoonlightActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            app.startActivities(arrayOf(library, relaunch), ActivityOptions.makeBasic().setLaunchDisplayId(active.workDisplayId).toBundle())
+            app.log.log("Moonlight: reconnecting on display ${active.workDisplayId}")
+        }
+    }
+
+    private class Keys(val label: String, vararg val codes: Short)
+
+    private val keys = listOf(
+        Keys("Esc", KeyboardTranslator.VK_ESCAPE.toShort()),
+        Keys("Win", KeyboardTranslator.VK_LWIN.toShort()),
+        Keys("Alt+Tab", KeyboardTranslator.VK_LMENU.toShort(), KeyboardTranslator.VK_TAB.toShort()),
+        Keys("Alt+Enter", KeyboardTranslator.VK_LMENU.toShort(), KeyboardTranslator.VK_RETURN.toShort()),
+        Keys("Win+G", KeyboardTranslator.VK_LWIN.toShort(), KeyboardTranslator.VK_G.toShort()),
+        Keys("Task Mgr", KeyboardTranslator.VK_LCONTROL.toShort(), KeyboardTranslator.VK_LSHIFT.toShort(), KeyboardTranslator.VK_ESCAPE.toShort()),
+    )
+
+    @Composable
+    private fun Panel(onClose: () -> Unit) {
+        val app = XrBuddyApp.from(game)
+        val settings by app.session.settings.collectAsStateWithLifecycle()
+        val mode = app.session.displayMode(settings)
+        var showCommands by remember { mutableStateOf(false) }
+        var confirmQuit by remember { mutableStateOf(false) }
+        var modeWhy by remember { mutableStateOf<String?>(null) }
+        val appName = game.intent.getStringExtra(Game.EXTRA_APP_NAME) ?: "Stream"
+        val stats = game.lastPerfText?.lineSequence()?.firstOrNull { it.isNotBlank() }
+
+        Box(Modifier.fillMaxSize().background(Color(0x80000000)).clickable(onClick = onClose)) {
+            Column(
+                Modifier.align(Alignment.CenterEnd).padding(24.dp).width(400.dp).fillMaxHeight()
+                    .clip(RoundedCornerShape(28.dp)).background(Xr.Surface).clickable(enabled = false) {}.padding(26.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(appName, color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.02).em, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stats ?: "Stats overlay off", color = Xr.TextDim, fontSize = 13.sp, fontFamily = Xr.Mono, maxLines = 2)
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionLabel("Glasses show")
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Xr.Bg).padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(DisplayMode.Standard, DisplayMode.Wide, DisplayMode.Desktop3D, DisplayMode.Game3D).forEach { m ->
+                            val on = m == mode
+                            // Greyed when these glasses can't show it; tapping says why.
+                            val reason = app.session.unavailableReason(m)
+                            Box(
+                                Modifier.weight(1f).height(44.dp).alpha(if (reason != null && !on) 0.38f else 1f).clip(RoundedCornerShape(11.dp))
+                                    .background(if (on) Xr.Accent else Color.Transparent)
+                                    .clickable { if (reason != null) modeWhy = reason else switchMode(app, m) },
+                                contentAlignment = Alignment.Center,
+                            ) { Text(m.short, color = if (on) Xr.OnAccent else Xr.TextMuted, fontSize = 14.sp, fontWeight = if (on) FontWeight.ExtraBold else FontWeight.SemiBold) }
+                        }
+                    }
+                    modeWhy?.let { Text(it, color = Xr.TextDim, fontSize = 13.sp) }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionLabel("Send keys")
+                    keys.chunked(3).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { k ->
+                                Box(
+                                    Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(12.dp)).background(Xr.SurfaceHi)
+                                        .clickable { thenInGame { XrBuddyApp.from(game).log.log("Moonlight: send ${k.label}"); game.sendKeys(k.codes) } },
+                                    contentAlignment = Alignment.Center,
+                                ) { Text(k.label, color = Xr.Text, fontSize = 14.sp, fontFamily = Xr.Mono) }
+                            }
+                        }
+                    }
+                }
+
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Xr.Bg)) {
+                    MenuRow("Keyboard on the phone") { onClose(); app.session.openTrackpad() }
+                    val commands = game.serverCmds.orEmpty()
+                    if (commands.isNotEmpty()) {
+                        MenuRow("Server commands", trailing = if (showCommands) "Hide" else "${commands.size}") { showCommands = !showCommands }
+                        if (showCommands) commands.forEachIndexed { i, c ->
+                            MenuRow("  $c", trailing = "Run") { thenInGame { game.sendExecServerCmd(i) } }
+                        }
+                    }
+                    MenuRow("Stats overlay", trailing = if (stats != null) "On" else "Off", divider = false) { game.toggleHUD(); onClose() }
+                }
+
+                Spacer(Modifier.weight(1f))
+                if (confirmQuit) {
+                    Text("Quit $appName on the PC? Unsaved progress is lost.", color = Xr.TextMuted, fontSize = 14.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier.weight(1f).height(56.dp).clip(RoundedCornerShape(16.dp)).background(Xr.SurfaceHi)
+                            .clickable { if (confirmQuit) confirmQuit = false else { hideMenu(); game.disconnect() } },
+                        contentAlignment = Alignment.Center,
+                    ) { Text(if (confirmQuit) "Keep playing" else "Disconnect", color = Xr.Text, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
+                    Box(
+                        Modifier.weight(1f).height(56.dp).clip(RoundedCornerShape(16.dp)).background(if (confirmQuit) Xr.Bad else Xr.Bad.copy(alpha = 0.16f))
+                            .clickable { if (confirmQuit) { hideMenu(); game.quitNow() } else confirmQuit = true },
+                        contentAlignment = Alignment.Center,
+                    ) { Text(if (confirmQuit) "Quit" else "Quit game", color = if (confirmQuit) Xr.OnAccent else Xr.Bad, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold) }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun MenuRow(text: String, trailing: String? = null, divider: Boolean = true, onClick: () -> Unit) {
+        Column {
+            Row(
+                Modifier.fillMaxWidth().height(52.dp).clickable(onClick = onClick).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(text, color = Xr.Text, fontSize = 15.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(trailing?.let { "$it ›" } ?: "›", color = Xr.TextDim, fontSize = 14.sp)
+            }
+            if (divider) Box(Modifier.fillMaxWidth().height(1.dp).background(Xr.Line))
+        }
+    }
+}

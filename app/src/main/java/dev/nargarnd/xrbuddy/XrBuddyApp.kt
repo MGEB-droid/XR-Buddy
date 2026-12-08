@@ -1,0 +1,84 @@
+package dev.nargarnd.xrbuddy
+
+import android.app.Application
+import dev.nargarnd.xrbuddy.glasses.GlassesController
+import dev.nargarnd.xrbuddy.home.AppCatalog
+import dev.nargarnd.xrbuddy.session.GlassesDisplayMonitor
+import dev.nargarnd.xrbuddy.session.SessionManager
+import dev.nargarnd.xrbuddy.shell.ShellClient
+import dev.nargarnd.xrbuddy.util.AppLog
+import kotlin.concurrent.thread
+import dev.nargarnd.xrbuddy.session.GlassesDisplayStore
+import dev.nargarnd.xrbuddy.session.GlassesSelector
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+/** Process-wide singletons. Small enough that a DI framework would be noise. */
+class XrBuddyApp : Application() {
+
+    val log = AppLog()
+    lateinit var shell: ShellClient
+    /** The glasses as the app sees them: VITURE ([GlassesController]) or display-only ([GlassesSelector]). */
+    lateinit var glasses: GlassesSelector
+    /** VITURE-only controls and diagnostics; null while other glasses are in use. */
+    val viture: GlassesController? get() = glasses.viture.takeIf { glasses.active.value === it }
+    /** What the user said about external displays the app doesn't recognise. */
+    lateinit var glassesStore: GlassesDisplayStore
+    private val appScope = kotlinx.coroutines.MainScope()
+    lateinit var displays: GlassesDisplayMonitor
+    lateinit var session: SessionManager
+    lateinit var presets: dev.nargarnd.xrbuddy.ui.PresetStore
+    lateinit var sbs: dev.nargarnd.xrbuddy.media.SbsSession
+    lateinit var homeLayout: dev.nargarnd.xrbuddy.home.HomeLayoutStore
+    /** The Snapdragon NPU for the depth model, with Qualcomm's runtime supplied by the user. */
+    lateinit var npu: dev.nargarnd.xrbuddy.media.depth.NpuRuntime
+    /** Counted down at the end of [onCreate]: the other build's calls (SiblingProvider) wait for it. */
+    val ready = java.util.concurrent.CountDownLatch(1)
+
+    override fun onCreate() {
+        super.onCreate()
+        presets = dev.nargarnd.xrbuddy.ui.PresetStore(this)
+        dev.nargarnd.xrbuddy.media.depth.DepthPerf.init(this)
+        npu = dev.nargarnd.xrbuddy.media.depth.NpuRuntime(this, log::log)
+        dev.nargarnd.xrbuddy.setup.SetupModel.hasTelephony =
+            packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEPHONY)
+        shell = ShellClient(this, BuildConfig.DEBUG, log::log).also { it.attach() }
+        glassesStore = GlassesDisplayStore(this)
+        // The other XR Buddy build (release or debug) may drive the glasses: no USB link to them
+        // then, from the very first connect (its commands would fail, or take the interface).
+        val sibling = dev.nargarnd.xrbuddy.session.SiblingBuild(this, shell, log::log)
+        thread(name = "sibling-ask", isDaemon = true) { sibling.state() }
+        val vitureGlasses = GlassesController(this, log::log)
+        vitureGlasses.linkAllowed = { (::session.isInitialized && session.holdsGlasses) || !sibling.mayHoldGlasses() }
+        vitureGlasses.attach()
+        displays = GlassesDisplayMonitor(this, glassesStore, { vitureGlasses.usbPresent.value }, log::log).also { it.start() }
+        // Which display is the glasses depends on VITURE being on USB and on the user's answers.
+        appScope.launch {
+            combine(vitureGlasses.usbPresent, glassesStore.accepted, glassesStore.rejected) { _, _, _ -> }.collect { displays.refresh() }
+        }
+        glasses = GlassesSelector(vitureGlasses, displays, glassesStore, appScope, log::log)
+        session = SessionManager(this, shell, displays, glasses, vitureGlasses, sibling, log::log).also { it.start() }
+        sbs = dev.nargarnd.xrbuddy.media.SbsSession(this)
+        homeLayout = dev.nargarnd.xrbuddy.home.HomeLayoutStore(this)
+        // Moonlight's stream profiles (its own Application class did this).
+        if (!com.limelight.profiles.ProfilesManager.getInstance().load(this)) log.log("Moonlight: stream profiles failed to load")
+        // Our in-stream menu instead of Artemis' list dialogs.
+        com.limelight.Game.menuFactory = java.util.function.Function { dev.nargarnd.xrbuddy.moonlight.StreamMenu(it) }
+        session.bringPlayerToFront = sbs::bringToFront
+        // Glasses Home shows the app grid at once if the catalog is already warm.
+        AppCatalog.watch(this)
+        thread(name = "app-catalog", isDaemon = true) { runCatching { AppCatalog.load(this) } }
+        log.log("XR Buddy ${BuildConfig.VERSION_NAME} started on ${dev.nargarnd.xrbuddy.session.PhoneProfile.describe()}")
+        ready.countDown()
+    }
+
+    /** One 3D depth for the 3D desktop and AI 3D video alike (Settings › 3D and HUD). */
+    fun setDepthStrength(strength: dev.nargarnd.xrbuddy.media.SbsSession.Strength) {
+        session.setDesktopStrength(strength)
+        sbs.setStrength(strength)
+    }
+
+    companion object {
+        fun from(context: android.content.Context): XrBuddyApp = context.applicationContext as XrBuddyApp
+    }
+}

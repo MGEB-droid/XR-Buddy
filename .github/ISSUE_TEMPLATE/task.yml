@@ -1,0 +1,50 @@
+# The required field labels below are checked on every issue by .github/workflows/issue-check.yml:
+# rename a label in both places.
+name: Task
+description: Planned work that isn't a bug or a new feature, such as research, a test on hardware or housekeeping.
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Why this is needed and what is known so far. Link issues, PRs and docs.
+    validations:
+      required: true
+  - type: textarea
+    id: todo
+    attributes:
+      label: What to do
+      description: The steps, as a checklist.
+      placeholder: |
+        - [ ] Measure …
+        - [ ] Try …
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: "What has to be true to close this: a number reached, a check passed, a decision written down."
+    validations:
+      required: true
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware needed
+      description: What it takes to do and check this work.
+      options:
+        - None (code, docs or the PC tools are enough)
+        - A phone, no glasses
+        - VITURE Beast and a phone
+        - Other VITURE glasses
+        - Other glasses or a specific phone
+    validations:
+      required: true
+  - type: input
+    id: area
+    attributes:
+      label: Area
+      description: Modules, files or diag checks involved.
+      placeholder: app/.../media/StereoView.kt, diag hud:stroke
+    validations:
+      required: false

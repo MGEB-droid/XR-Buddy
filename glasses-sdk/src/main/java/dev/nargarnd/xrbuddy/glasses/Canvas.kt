@@ -1,0 +1,30 @@
+package dev.nargarnd.xrbuddy.glasses
+
+/**
+ * What the phone sees as the glasses display. Each canvas is a native display mode family; the
+ * Beast firmware (20.0.01.026) accepts every primary code below, see docs/SDK-VERIFICATION.md.
+ * Changing canvas re-plugs the display, so the session restarts.
+ */
+enum class Canvas(val label: String, private val code60: Int, private val code120: Int?, val fallback: Int?) {
+    /** 1920x1200, the "Calm cockpit" canvas; the only one with a 120 Hz variant the firmware takes. */
+    Standard("Standard", Viture.NATIVE_DISPLAY_1920_1200_60, Viture.NATIVE_DISPLAY_1920_1200_120, null),
+    /** 3840x1200 across the field of view; the glasses pan it with head tracking (Anchor only). */
+    UltraWide("UltraWide", Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1200_60, null, Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1080_60),
+    /** 3840x1200 split per eye: left half to the left eye, right half to the right. For SBS video. */
+    Sbs3D("3D SBS", Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60, null, Viture.NATIVE_DISPLAY_3D_SBS_3840_1080_60);
+
+    /** The display-mode code to request; 120 Hz only where the firmware offers it. */
+    fun code(prefer120Hz: Boolean): Int = if (prefer120Hz) code120 ?: code60 else code60
+
+    companion object {
+        /** The canvas a display-mode code belongs to, or null for codes outside the three families. */
+        fun of(code: Int): Canvas? = when {
+            code == Viture.NATIVE_DISPLAY_1920_1200_60 || code == Viture.NATIVE_DISPLAY_1920_1200_120 -> Standard
+            // 1080-line glasses (VITURE One, Pro...) and the Beast in side mode.
+            code == Viture.NATIVE_DISPLAY_1920_1080_60 || code == Viture.NATIVE_DISPLAY_1920_1080_120 -> Standard
+            Viture.isUltraWide(code) -> UltraWide
+            Viture.isSbs(code) -> Sbs3D
+            else -> null
+        }
+    }
+}

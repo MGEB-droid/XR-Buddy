@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VITURE glasses control interface. Vendor 0x35CA = 13770. Beast: 0x1201 / 0x1211. -->
+<resources>
+    <usb-device vendor-id="13770" product-id="4609" />
+    <usb-device vendor-id="13770" product-id="4625" />
+</resources>

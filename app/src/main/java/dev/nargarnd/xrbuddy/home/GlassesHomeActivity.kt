@@ -1,0 +1,708 @@
+package dev.nargarnd.xrbuddy.home
+
+import android.content.ComponentName
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SportsEsports
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.lifecycleScope
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.session.SessionManager
+import dev.nargarnd.xrbuddy.session.TaskLister
+import dev.nargarnd.xrbuddy.ui.dofName
+import dev.nargarnd.xrbuddy.ui.theme.PrimaryButton
+import dev.nargarnd.xrbuddy.ui.theme.SectionLabel
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import dev.nargarnd.xrbuddy.ui.theme.XrTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import dev.nargarnd.xrbuddy.session.PhoneProfile
+
+/**
+ * The launcher shown on the glasses display. It must stay resident as the root task of that
+ * display: without a task there, HyperOS falls back to mirroring the phone.
+ *
+ * Layout ("Calm cockpit", docs/design/CockpitHome.dc.html): clock, mode readout and running list
+ * on the left; search and a six-column grid on the right. Sizes are the artboard's pixels at the
+ * glasses' 240 dpi (1 px = 2/3 dp).
+ *
+ * Above the grid, up to one row of favourites stays pinned; folders come first in the grid and their
+ * apps show only inside them ([HomeLayout]). Long-press a tile (hold a finger still on the trackpad)
+ * for its menu; folder names are typed with the trackpad keyboard.
+ */
+class GlassesHomeActivity : ComponentActivity() {
+
+    /** True while the large "running apps" panel is shown (opened by the Recents button). */
+    private val showRunningPanel = mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_SHOW_RUNNING, false)) showRunningPanel.value = true
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val app = XrBuddyApp.from(this)
+        val displayId = display.displayId
+        if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+            // Tasks migrate to the phone when the glasses unplug; never live there.
+            app.log.log("Glasses Home landed on the phone display; closing")
+            finishAndRemoveTask()
+            return
+        }
+        current = this
+        app.log.log("Glasses Home created on display $displayId")
+        showRunningPanel.value = intent.getBooleanExtra(EXTRA_SHOW_RUNNING, false)
+        // Back closes the running panel if open; otherwise it is swallowed (predictive-back aware):
+        // a finished home means the glasses mirror the phone.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { showRunningPanel.value = false }
+        })
+
+        setContent {
+            XrTheme {
+                HomeScreen(
+                    displayId = displayId,
+                    showRunningPanel = showRunningPanel,
+                    onLaunch = { component, label ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            val shell = app.shell.service
+                            if (shell == null) {
+                                app.log.log("Cannot launch $label: shell service not bound")
+                            } else {
+                                val out = app.session.launcher.launch(shell, component, displayId)
+                                app.log.log("Launch $label on $displayId: ${out.lines().firstOrNull { it.contains("Status") } ?: out.take(80)}")
+                            }
+                        }
+                    },
+                    onClose = { pkg ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            app.shell.service?.exec("am force-stop $pkg")
+                            app.log.log("Closed $pkg")
+                        }
+                    },
+                    onMoonlight = {
+                        // Our built-in Moonlight (moonlight/MoonlightActivity), on this display.
+                        startActivity(
+                            android.content.Intent(this, dev.nargarnd.xrbuddy.moonlight.MoonlightActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                            android.app.ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle(),
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (display.displayId == android.view.Display.DEFAULT_DISPLAY) finishAndRemoveTask()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (current === this) current = null
+        // Whatever closed us, the session wants a resident home on the glasses.
+        XrBuddyApp.from(this).session.onHomeDestroyed(display.displayId)
+    }
+
+    companion object {
+        const val EXTRA_SHOW_RUNNING = "dev.nargarnd.xrbuddy.SHOW_RUNNING"
+        /** The live instance, so the session can close it when the glasses go away. */
+        @Volatile var current: GlassesHomeActivity? = null
+    }
+}
+
+private data class RunningEntry(val task: TaskLister.RunningTask, val label: String, val icon: ImageBitmap, val launch: ComponentName)
+
+/**
+ * True while this screen is drawn through the HUD shader. The HUD has one brightness, so weight is
+ * all that sets text apart there: what is quietly bold on a normal screen comes out heavy.
+ */
+private val LocalHudLook = compositionLocalOf { false }
+
+@Composable
+private fun HomeScreen(
+    displayId: Int,
+    showRunningPanel: MutableState<Boolean>,
+    onLaunch: (ComponentName, String) -> Unit,
+    onMoonlight: () -> Unit,
+    onClose: (String) -> Unit,
+) {
+    val app = XrBuddyApp.from(LocalContext.current)
+    val session by app.session.state.collectAsState()
+    val settings by app.session.settings.collectAsState()
+    val hud = settings.hud && (session as? SessionManager.State.Active)?.let { it.desktop3d && it.workDisplayId == displayId } == true
+    CompositionLocalProvider(LocalHudLook provides hud) {
+        HomeContent(displayId, showRunningPanel, onLaunch, onMoonlight, onClose)
+    }
+}
+
+@Composable
+private fun HomeContent(
+    displayId: Int,
+    showRunningPanel: MutableState<Boolean>,
+    onLaunch: (ComponentName, String) -> Unit,
+    onMoonlight: () -> Unit,
+    onClose: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val app = XrBuddyApp.from(context)
+    // Reloads when a package is installed or removed during the session.
+    val catalogVersion by AppCatalog.version.collectAsState()
+    val apps by produceState<List<AppEntry>>(emptyList(), catalogVersion) {
+        value = withContext(Dispatchers.IO) { AppCatalog.load(context) }
+    }
+    val byPackage = remember(apps) { apps.groupBy { it.component.packageName } }
+    var query by remember { mutableStateOf("") }
+    val clock by produceState(initialValue = "" to "") {
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val date = SimpleDateFormat("EEEE d MMMM", Locale.getDefault())
+        while (true) {
+            val now = Date()
+            value = time.format(now) to date.format(now).replaceFirstChar { it.uppercase() }
+            // Wake just after the next minute boundary instead of polling.
+            delay(60_000 - now.time % 60_000 + 50)
+        }
+    }
+    val glasses by app.glasses.state.collectAsState()
+    val display by app.displays.display.collectAsState()
+    val session by app.session.state.collectAsState()
+    val settings by app.session.settings.collectAsState()
+    // Running apps on this display. Polling costs a system_server dump each time, so keep it slow and
+    // only while this screen is actually resumed (USB audio on the glasses is sensitive to load).
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val running by produceState<List<RunningEntry>>(emptyList(), apps) {
+        val exclude = PhoneProfile.notRunningApps(context)
+        while (true) {
+            val shell = app.shell.service
+            val resumed = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            if (shell != null && apps.isNotEmpty() && resumed) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching {
+                        TaskLister.runningOnDisplay(shell, displayId, exclude).map { t ->
+                            val entry = byPackage[t.packageName]?.firstOrNull()
+                            val pm = context.packageManager
+                            val label = entry?.label ?: runCatching {
+                                pm.getApplicationLabel(pm.getApplicationInfo(t.packageName, 0)).toString()
+                            }.getOrDefault(t.packageName)
+                            val icon = entry?.icon ?: runCatching {
+                                pm.getApplicationIcon(t.packageName).toBitmap(128, 128).asImageBitmap()
+                            }.getOrElse { apps.first().icon }
+                            RunningEntry(t, label, icon, entry?.component ?: t.component)
+                        }
+                    }.getOrDefault(value)
+                }
+            }
+            delay(8_000)
+        }
+    }
+    val layoutStore = app.homeLayout
+    val layout by layoutStore.layout.collectAsState()
+    // Forget favourites and folder entries of apps that were uninstalled.
+    LaunchedEffect(apps) { if (apps.isNotEmpty()) layoutStore.prune(apps.mapTo(mutableSetOf()) { it.key }) }
+    val byKey = remember(apps) { apps.associateBy { it.key } }
+    val favourites = remember(apps, layout) { apps.filter { it.key in layout.favourites } }
+    // Searching looks through every app, folders included; otherwise folders first, then loose apps.
+    val gridItems: List<GridItem> = remember(apps, layout, query) {
+        if (query.isNotBlank()) {
+            apps.filter { it.label.contains(query, ignoreCase = true) }.map { GridItem.App(it) }
+        } else {
+            val folders = layout.folders.map { f -> f to f.apps.mapNotNull { byKey[it] } }
+                .filter { it.second.isNotEmpty() }
+                .sortedBy { it.first.name.lowercase() }
+                .map { (f, entries) -> GridItem.Folder(f, entries) }
+            val inFolders = layout.folders.flatMapTo(mutableSetOf()) { it.apps }
+            folders + apps.filter { it.key !in inFolders }.map { GridItem.App(it) }
+        }
+    }
+    var menuApp by remember { mutableStateOf<AppEntry?>(null) }
+    var menuFolder by remember { mutableStateOf<AppFolder?>(null) }
+    var openFolderId by remember { mutableStateOf<String?>(null) }
+    var naming by remember { mutableStateOf<NameRequest?>(null) }
+    val openFolder = gridItems.firstOrNull { it is GridItem.Folder && it.folder.id == openFolderId } as? GridItem.Folder
+    val tileMenu: (AppEntry) -> Unit = { menuApp = it }
+
+    Box(Modifier.fillMaxSize().background(Xr.Bg)) {
+        Row(Modifier.fillMaxSize().padding(horizontal = 64.dp, vertical = 56.dp), horizontalArrangement = Arrangement.spacedBy(64.dp)) {
+            // ---- left column: clock, readout, Moonlight, running
+            Column(Modifier.width(347.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                Column {
+                    Text(clock.first, color = Xr.Text, fontSize = 88.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = (-0.04).em, lineHeight = 88.sp)
+                    Text(clock.second, color = Xr.TextDim, fontSize = 20.sp, modifier = Modifier.padding(top = 6.dp))
+                    val dof = dofName(glasses.dof)
+                    // On the 3D desktop / HUD this screen lives on the virtual display: name the mode
+                    // instead of the physical canvas, and give the virtual display's own size.
+                    val virtual = (session as? SessionManager.State.Active)?.let { it.desktop3d && it.workDisplayId == displayId } == true
+                    val mode = if (virtual) app.session.displayMode(settings, Canvas.of(glasses.displayMode)).label
+                    else Canvas.of(glasses.displayMode)?.takeIf { it != Canvas.Standard }?.label
+                    val size = if (virtual) context.resources.displayMetrics.let { "${it.widthPixels} × ${it.heightPixels}" }
+                    else display?.let { "${it.width} × ${it.height}" }
+                    val readout = listOfNotNull(
+                        dof.ifEmpty { null },
+                        mode,
+                        size,
+                        runCatching { context.display.refreshRate.toInt() }.getOrNull()?.let { "$it Hz" },
+                    ).joinToString(" · ")
+                    if (readout.isNotEmpty()) Text(readout, color = Xr.TextFaint, fontSize = 15.sp, fontFamily = Xr.Mono, modifier = Modifier.padding(top = 8.dp))
+                }
+                PrimaryButton("Moonlight stream", icon = Icons.Filled.SportsEsports, onClick = onMoonlight)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Running")
+                    if (running.isEmpty()) {
+                        Text("Nothing running yet", color = Xr.TextFaint, fontSize = 17.sp, modifier = Modifier.padding(top = 6.dp))
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(running, key = { it.task.taskId }) { r ->
+                                RunningRow(r, onOpen = { onLaunch(r.launch, r.label) }, onClose = { onClose(r.task.packageName) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- right column: search + grid
+            Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    SearchField(query, onChange = { query = it }, modifier = Modifier.width(373.dp))
+                }
+                if (apps.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Loading apps…", color = Xr.TextDim) }
+                } else {
+                    if (favourites.isNotEmpty()) {
+                        // Pinned: stays put while the grid below scrolls. Same six columns as the grid.
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SectionLabel("Favourites")
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                for (i in 0 until HomeLayout.MAX_FAVOURITES) {
+                                    Box(Modifier.weight(1f)) {
+                                        favourites.getOrNull(i)?.let { e ->
+                                            AppTile(e, onLongClick = { tileMenu(e) }) { onLaunch(e.component, e.label) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (favourites.isNotEmpty()) SectionLabel("Apps")
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(6),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(gridItems, key = { it.key }) { item ->
+                                when (item) {
+                                    is GridItem.App -> AppTile(item.entry, onLongClick = { tileMenu(item.entry) }) {
+                                        onLaunch(item.entry.component, item.entry.label)
+                                    }
+                                    is GridItem.Folder -> FolderTile(item.folder, item.entries, onLongClick = { menuFolder = item.folder }) {
+                                        openFolderId = item.folder.id
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (showRunningPanel.value) {
+            RunningPanel(
+                running = running,
+                onOpen = { r -> showRunningPanel.value = false; onLaunch(r.launch, r.label) },
+                onClose = { r -> onClose(r.task.packageName) },
+                onDismiss = { showRunningPanel.value = false },
+            )
+        }
+        openFolder?.let { f ->
+            BackHandler { openFolderId = null }
+            FolderPanel(
+                f.folder, f.entries,
+                onOpen = { e -> openFolderId = null; onLaunch(e.component, e.label) },
+                onLongClick = tileMenu,
+                onDismiss = { openFolderId = null },
+            )
+        }
+        menuApp?.let { e ->
+            BackHandler { menuApp = null }
+            AppMenu(
+                e, layout,
+                onDismiss = { menuApp = null },
+                onToggleFavourite = { layoutStore.toggleFavourite(e.key); menuApp = null },
+                onMoveTo = { f -> layoutStore.moveToFolder(e.key, f.id); menuApp = null },
+                onNewFolder = { naming = NameRequest.NewFolder(e); menuApp = null },
+                onRemoveFromFolder = { layoutStore.removeFromFolder(e.key); menuApp = null },
+            )
+        }
+        menuFolder?.let { f ->
+            BackHandler { menuFolder = null }
+            FolderMenu(
+                f,
+                onDismiss = { menuFolder = null },
+                onRename = { naming = NameRequest.Rename(f); menuFolder = null },
+                onDelete = { layoutStore.deleteFolder(f.id); if (openFolderId == f.id) openFolderId = null; menuFolder = null },
+            )
+        }
+        naming?.let { req ->
+            BackHandler { naming = null }
+            NameDialog(
+                title = if (req is NameRequest.Rename) "Rename folder" else "New folder",
+                initial = (req as? NameRequest.Rename)?.folder?.name.orEmpty(),
+                onDismiss = { naming = null },
+                onDone = { name ->
+                    when (req) {
+                        is NameRequest.NewFolder -> layoutStore.newFolder(name, req.app.key)
+                        is NameRequest.Rename -> layoutStore.renameFolder(req.folder.id, name)
+                    }
+                    naming = null
+                },
+            )
+        }
+    }
+}
+
+private val AppEntry.key: String get() = component.flattenToString()
+
+private sealed interface GridItem {
+    val key: String
+
+    data class App(val entry: AppEntry) : GridItem {
+        override val key get() = entry.key
+    }
+
+    data class Folder(val folder: AppFolder, val entries: List<AppEntry>) : GridItem {
+        override val key get() = "folder:" + folder.id
+    }
+}
+
+private sealed interface NameRequest {
+    data class NewFolder(val app: AppEntry) : NameRequest
+    data class Rename(val folder: AppFolder) : NameRequest
+}
+
+@Composable
+private fun SearchField(value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier.height(46.dp).clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(Icons.Filled.Search, null, Modifier.size(20.dp), tint = Xr.TextDim)
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Text("Search apps", color = Xr.TextDim, fontSize = 16.sp)
+            BasicTextField(
+                value = value, onValueChange = onChange, singleLine = true,
+                textStyle = TextStyle(color = Xr.Text, fontSize = 16.sp),
+                cursorBrush = SolidColor(Xr.Accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            Box(Modifier.size(32.dp).clip(CircleShape).clickable { onChange("") }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Close, "Clear", Modifier.size(16.dp), tint = Xr.TextDim)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RunningRow(r: RunningEntry, onOpen: () -> Unit, onClose: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(62.dp).clip(RoundedCornerShape(15.dp)).background(Xr.SurfaceHi).clickable(onClick = onOpen).padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Image(bitmap = r.icon, contentDescription = r.label, modifier = Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)))
+        Text(r.label, Modifier.weight(1f), color = Xr.Text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(Modifier.size(48.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.Close, "Close ${r.label}", Modifier.size(20.dp), tint = Xr.TextMuted)
+        }
+    }
+}
+
+@Composable
+private fun AppTile(entry: AppEntry, onLongClick: () -> Unit, onClick: () -> Unit) {
+    Tile(entry.label, onLongClick, onClick) {
+        Image(bitmap = entry.icon, contentDescription = entry.label, modifier = Modifier.size(69.dp).clip(RoundedCornerShape(19.dp)))
+    }
+}
+
+/** A folder: up to four of its icons in a 2x2 block, and its name. */
+@Composable
+private fun FolderTile(folder: AppFolder, entries: List<AppEntry>, onLongClick: () -> Unit, onClick: () -> Unit) {
+    Tile(folder.name, onLongClick, onClick) {
+        Box(Modifier.size(69.dp).clip(RoundedCornerShape(19.dp)).background(Xr.SurfaceHi).padding(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                for (row in 0..1) Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    for (col in 0..1) {
+                        val e = entries.getOrNull(row * 2 + col)
+                        if (e != null) Image(bitmap = e.icon, contentDescription = null, modifier = Modifier.size(24.dp).clip(RoundedCornerShape(7.dp)))
+                        else Spacer(Modifier.size(24.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Tile(label: String, onLongClick: () -> Unit, onClick: () -> Unit, icon: @Composable () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(vertical = 10.dp, horizontal = 4.dp),
+    ) {
+        icon()
+        Spacer(Modifier.height(9.dp))
+        Text(
+            // Regular in HUD mode: SemiBold labels came out heavier than the date line there.
+            label, color = Xr.Text, fontSize = 16.sp, fontWeight = if (LocalHudLook.current) FontWeight.Normal else FontWeight.SemiBold, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** Dimmed full-screen scrim; a tap outside [content] dismisses. */
+@Composable
+private fun Scrim(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Color(0xCC05070A)).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
+        // Taps on the card itself must not reach the scrim.
+        Box(Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}) { content() }
+    }
+}
+
+@Composable
+private fun Card(width: Dp, content: @Composable () -> Unit) {
+    Column(
+        Modifier.width(width).clip(RoundedCornerShape(24.dp)).background(Xr.Surface).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) { content() }
+}
+
+@Composable
+private fun MenuRow(text: String, enabled: Boolean = true, icon: ImageVector? = null, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi)
+            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (icon != null) Icon(icon, null, Modifier.size(22.dp), tint = if (enabled) Xr.Accent else Xr.TextFaint)
+        Text(text, color = if (enabled) Xr.Text else Xr.TextFaint, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun AppMenu(
+    entry: AppEntry,
+    layout: HomeLayout,
+    onDismiss: () -> Unit,
+    onToggleFavourite: () -> Unit,
+    onMoveTo: (AppFolder) -> Unit,
+    onNewFolder: () -> Unit,
+    onRemoveFromFolder: () -> Unit,
+) {
+    var choosingFolder by remember { mutableStateOf(false) }
+    val current = layout.folderOf(entry.key)
+    Scrim(onDismiss) {
+        Card(440.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                Image(bitmap = entry.icon, contentDescription = null, modifier = Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)))
+                Text(entry.label, color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (!choosingFolder) {
+                val fav = entry.key in layout.favourites
+                val full = !fav && layout.favourites.size >= HomeLayout.MAX_FAVOURITES
+                MenuRow(
+                    when {
+                        fav -> "Remove from favourites"
+                        full -> "Favourites full (${HomeLayout.MAX_FAVOURITES})"
+                        else -> "Add to favourites"
+                    },
+                    enabled = !full, icon = Icons.Filled.Star, onClick = onToggleFavourite,
+                )
+                MenuRow("Move to folder…", icon = Icons.Filled.Folder) { choosingFolder = true }
+                if (current != null) MenuRow("Remove from " + current.name, icon = Icons.Filled.Close, onClick = onRemoveFromFolder)
+            } else {
+                SectionLabel("Move to")
+                val targets = layout.folders.filter { it.id != current?.id }.sortedBy { it.name.lowercase() }
+                LazyColumn(Modifier.height(64.dp * minOf(5, targets.size + 1)), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(targets, key = { it.id }) { f -> MenuRow(f.name, icon = Icons.Filled.Folder) { onMoveTo(f) } }
+                    item { MenuRow("New folder…", icon = Icons.Filled.Folder, onClick = onNewFolder) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderMenu(folder: AppFolder, onDismiss: () -> Unit, onRename: () -> Unit, onDelete: () -> Unit) {
+    Scrim(onDismiss) {
+        Card(440.dp) {
+            Text(folder.name, color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(bottom = 8.dp))
+            MenuRow("Rename", icon = Icons.Filled.Folder, onClick = onRename)
+            MenuRow("Delete folder (apps go back to the grid)", icon = Icons.Filled.Close, onClick = onDelete)
+        }
+    }
+}
+
+/** An open folder: its apps in the same tiles, over the home screen. */
+@Composable
+private fun FolderPanel(folder: AppFolder, entries: List<AppEntry>, onOpen: (AppEntry) -> Unit, onLongClick: (AppEntry) -> Unit, onDismiss: () -> Unit) {
+    Scrim(onDismiss) {
+        Card(820.dp) {
+            Text(folder.name, color = Xr.Text, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(bottom = 8.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(5),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.height(130.dp * minOf(3, (entries.size + 4) / 5)),
+            ) {
+                items(entries, key = { it.key }) { e -> AppTile(e, onLongClick = { onLongClick(e) }) { onOpen(e) } }
+            }
+        }
+    }
+}
+
+/** Folder name, typed with the trackpad keyboard ("Type text") into the focused field. */
+@Composable
+private fun NameDialog(title: String, initial: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
+    var name by remember { mutableStateOf(initial) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    Scrim(onDismiss) {
+        Card(520.dp) {
+            Text(title, color = Xr.Text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+            Text("Type the name with the trackpad keyboard.", color = Xr.TextDim, fontSize = 15.sp)
+            Box(
+                Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(14.dp)).background(Xr.SurfaceHi).padding(horizontal = 16.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (name.isEmpty()) Text("Folder name", color = Xr.TextDim, fontSize = 18.sp)
+                BasicTextField(
+                    value = name, onValueChange = { name = it.take(30) }, singleLine = true,
+                    textStyle = TextStyle(color = Xr.Text, fontSize = 18.sp),
+                    cursorBrush = SolidColor(Xr.Accent),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.weight(1f)) { MenuRow("Cancel", onClick = onDismiss) }
+                Box(Modifier.weight(1f)) { MenuRow("Save", enabled = name.isNotBlank()) { onDone(name.trim()) } }
+            }
+        }
+    }
+}
+
+/** Large "running apps" view; the fallback when the overlay cannot be drawn. */
+@Composable
+private fun RunningPanel(
+    running: List<RunningEntry>,
+    onOpen: (RunningEntry) -> Unit,
+    onClose: (RunningEntry) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Box(
+        Modifier.fillMaxSize().background(Color(0xCC05070A)).clickable(onClick = onDismiss),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("Running on the glasses", color = Xr.Text, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+            Spacer(Modifier.height(24.dp))
+            if (running.isEmpty()) {
+                Text("Nothing running. Tap anywhere to go back.", color = Xr.TextDim)
+            } else {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    items(running, key = { it.task.taskId }) { r ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(Xr.SurfaceHi).clickable { onOpen(r) }.padding(20.dp),
+                        ) {
+                            Image(bitmap = r.icon, contentDescription = r.label, modifier = Modifier.size(96.dp))
+                            Spacer(Modifier.height(12.dp))
+                            Text(r.label, color = Xr.Text, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.height(8.dp))
+                            Box(Modifier.size(48.dp).clip(CircleShape).clickable { onClose(r) }, contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.Close, contentDescription = "Close " + r.label, tint = Xr.TextMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

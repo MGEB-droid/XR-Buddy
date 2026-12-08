@@ -1,0 +1,260 @@
+package dev.nargarnd.xrbuddy.moonlight
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.graphics.BitmapFactory
+import android.os.IBinder
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.limelight.binding.PlatformBinding
+import com.limelight.computers.ComputerManagerListener
+import com.limelight.computers.ComputerManagerService
+import com.limelight.nvstream.http.ComputerDetails
+import com.limelight.nvstream.http.NvApp
+import com.limelight.nvstream.http.NvHTTP
+import com.limelight.nvstream.http.PairingManager
+import com.limelight.nvstream.wol.WakeOnLanSender
+import com.limelight.utils.ServerHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.StringReader
+import kotlin.concurrent.thread
+
+/**
+ * What the Moonlight screen shows, kept in step with Artemis' [ComputerManagerService]: the PCs it
+ * finds or knows, the selected one's apps (from its app-list poller), and pairing progress.
+ * Everything that talks to a host runs off the main thread; the UI only reads [state].
+ */
+class MoonlightModel(private val context: Context, private val scope: CoroutineScope, private val log: (String) -> Unit) {
+
+    /** One PC as the UI needs it; [details] is the service's live object, for Artemis calls. */
+    data class Pc(
+        val uuid: String,
+        val name: String,
+        val state: ComputerDetails.State,
+        val pairState: PairingManager.PairState?,
+        val runningGameId: Int,
+        val details: ComputerDetails,
+    ) {
+        val online get() = state == ComputerDetails.State.ONLINE
+        val paired get() = pairState == PairingManager.PairState.PAIRED
+    }
+
+    /** A pairing in progress: the PIN to type on the host, or how it ended. */
+    data class Pairing(val pcName: String, val pin: String?, val waiting: Boolean)
+
+    data class State(
+        val ready: Boolean = false,
+        val pcs: List<Pc> = emptyList(),
+        val selected: String? = null,
+        val apps: List<NvApp> = emptyList(),
+        val appsLoaded: Boolean = false,
+        val pairing: Pairing? = null,
+        /** A one-line outcome (pairing failed, game quit…); cleared by the next action. */
+        val message: String? = null,
+    ) {
+        val pc get() = pcs.firstOrNull { it.uuid == selected }
+        val running get() = pc?.runningGameId?.takeIf { it != 0 }?.let { id -> apps.firstOrNull { it.appId == id } }
+    }
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state
+
+    @Volatile private var binder: ComputerManagerService.ComputerManagerBinder? = null
+    private var poller: ComputerManagerService.ApplistPoller? = null
+    private var pollerFor: String? = null
+    private var lastRawAppList: String? = null
+    private var bound = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            val b = service as ComputerManagerService.ComputerManagerBinder
+            thread(name = "moonlight-bind", isDaemon = true) {
+                b.waitForReady()
+                binder = b
+                startUpdates()
+                _state.update { it.copy(ready = true) }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            binder = null
+        }
+    }
+
+    private val listener = ComputerManagerListener { details -> onComputerUpdated(details) }
+
+    fun start() {
+        if (bound) return
+        bound = context.bindService(Intent(context, ComputerManagerService::class.java), connection, Context.BIND_AUTO_CREATE)
+    }
+
+    fun stop() {
+        stopUpdates()
+        if (bound) runCatching { context.unbindService(connection) }
+        bound = false
+        binder = null
+    }
+
+    private fun startUpdates() {
+        binder?.startPolling(listener)
+    }
+
+    private fun stopUpdates(wait: Boolean = false) {
+        stopAppPoller()
+        binder?.stopPolling()
+        if (wait) binder?.waitForPollingStopped()
+    }
+
+    @Synchronized
+    private fun onComputerUpdated(details: ComputerDetails) {
+        val uuid = details.uuid ?: return
+        val pc = Pc(uuid, details.name ?: "PC", details.state, details.pairState, details.runningGameId, details)
+        if (_state.value.pcs.none { it.uuid == uuid && it.state == details.state }) log("Moonlight: ${pc.name} ${details.state} ${details.pairState} permission=0x${Integer.toHexString(details.permission)}")
+        _state.update { s ->
+            val pcs = (s.pcs.filter { it.uuid != uuid } + pc).sortedBy { it.name.lowercase() }
+            // First choice: an online, paired PC; else whichever came first.
+            val selected = s.selected?.takeIf { id -> pcs.any { it.uuid == id } }
+                ?: pcs.firstOrNull { it.online && it.paired }?.uuid
+                ?: pcs.firstOrNull()?.uuid
+            s.copy(pcs = pcs, selected = selected)
+        }
+        val s = _state.value
+        val selected = s.pc ?: return
+        if (selected.uuid != uuid) return
+        if (selected.online && selected.paired) {
+            ensureAppPoller(selected)
+            val raw = details.rawAppList
+            if (raw != null && raw != lastRawAppList) {
+                lastRawAppList = raw
+                val apps = runCatching { NvHTTP.getAppListByReader(StringReader(raw)).toList() }.getOrElse { emptyList() }
+                _state.update { it.copy(apps = apps, appsLoaded = true) }
+            }
+        } else {
+            stopAppPoller()
+        }
+    }
+
+    @Synchronized
+    private fun ensureAppPoller(pc: Pc) {
+        if (pollerFor == pc.uuid) return
+        stopAppPoller()
+        val live = binder?.getComputer(pc.uuid) ?: return
+        poller = binder?.createAppListPoller(live)?.also { it.start() }
+        pollerFor = pc.uuid
+    }
+
+    @Synchronized
+    private fun stopAppPoller() {
+        poller?.stop()
+        poller = null
+        pollerFor = null
+        lastRawAppList = null
+    }
+
+    fun select(uuid: String) {
+        if (_state.value.selected == uuid) return
+        stopAppPoller()
+        _state.update { it.copy(selected = uuid, apps = emptyList(), appsLoaded = false, message = null) }
+        _state.value.pc?.let { onComputerUpdated(it.details) }
+    }
+
+    fun dismissMessage() = _state.update { it.copy(message = null) }
+
+    private fun http(pc: ComputerDetails): NvHTTP {
+        val b = binder ?: error("Moonlight service not running")
+        return NvHTTP(ServerHelper.getCurrentAddressFromComputer(pc), pc.httpsPort, b.uniqueId, pc.serverCert, PlatformBinding.getCryptoProvider(context))
+    }
+
+    /** Pairs with [pc]: shows a PIN to type on the host and waits for it (the host decides when). */
+    fun pair(pc: Pc) {
+        val b = binder ?: return
+        if (!pc.online) { _state.update { it.copy(message = "${pc.name} is offline") }; return }
+        val pin = PairingManager.generatePinString()
+        _state.update { it.copy(pairing = Pairing(pc.name, pin, waiting = true), message = null) }
+        thread(name = "moonlight-pair", isDaemon = true) {
+            val message = try {
+                stopUpdates(wait = true)
+                val http = http(pc.details)
+                if (http.pairState == PairingManager.PairState.PAIRED) null else {
+                    val pm = http.pairingManager
+                    when (pm.pair(http.getServerInfo(true), pin, null)) {
+                        PairingManager.PairState.PAIRED -> {
+                            b.getComputer(pc.uuid)?.serverCert = pm.pairedCert
+                            b.invalidateStateForComputer(pc.uuid)
+                            null
+                        }
+                        PairingManager.PairState.PIN_WRONG -> "Wrong PIN. Try again."
+                        PairingManager.PairState.ALREADY_IN_PROGRESS -> "Another device is pairing with ${pc.name}."
+                        else -> if (pc.runningGameId != 0) "Can't pair while a game is running on ${pc.name}." else "Pairing with ${pc.name} failed."
+                    }
+                }
+            } catch (e: Exception) {
+                log("Moonlight: pairing with ${pc.name} failed: $e")
+                e.message ?: "Pairing failed"
+            }
+            log("Moonlight: pairing with ${pc.name}: ${message ?: "paired"}")
+            _state.update { it.copy(pairing = null, message = message) }
+            startUpdates()
+        }
+    }
+
+    fun cancelPairing() = _state.update { it.copy(pairing = null) }
+
+    fun wake(pc: Pc) {
+        thread(name = "moonlight-wol", isDaemon = true) {
+            val msg = runCatching { WakeOnLanSender.sendWolPacket(pc.details); "Wake-up sent to ${pc.name}" }
+                .getOrElse { "Couldn't wake ${pc.name}: ${it.message}" }
+            _state.update { it.copy(message = msg) }
+        }
+    }
+
+    /** Quits whatever runs on [pc], then [then] (on the main thread) if it worked. */
+    fun quit(pc: Pc, then: (() -> Unit)? = null) {
+        val name = _state.value.running?.appName ?: "the game"
+        scope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                runCatching { if (http(pc.details).quitApp()) null else "Couldn't quit $name" }
+                    .getOrElse { e -> if ((e as? com.limelight.nvstream.http.HostHttpResponseException)?.errorCode == 599) "$name was started by another device; quit it there." else e.message ?: "Couldn't quit $name" }
+            }
+            _state.update { it.copy(message = msg ?: "Quit $name") }
+            binder?.invalidateStateForComputer(pc.uuid)
+            if (msg == null) then?.invoke()
+        }
+    }
+
+    /** Starts (or resumes) [app] on [pc] in Moonlight's stream activity, on [activity]'s display. */
+    fun play(activity: android.app.Activity, pc: Pc, app: NvApp) {
+        val b = binder ?: return
+        val prefs = com.limelight.preferences.PreferenceConfiguration.readPreferences(context)
+        val vDisplay = prefs.useVirtualDisplay && pc.details.vDisplaySupported && pc.details.vDisplayDriverReady
+        log("Moonlight: start ${app.appName} on ${pc.name}")
+        ServerHelper.doStart(activity, app, pc.details, b, vDisplay)
+    }
+
+    // ---- box art ----
+
+    private val art = LruCache<String, ImageBitmap>(48)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val artDispatcher = Dispatchers.IO.limitedParallelism(3)
+
+    /** The host's box art for [app], cached; null if it has none or can't be reached. */
+    suspend fun boxArt(pc: Pc, app: NvApp): ImageBitmap? {
+        val key = "${pc.uuid}/${app.appId}"
+        art.get(key)?.let { return it }
+        return withContext(artDispatcher) {
+            runCatching {
+                http(pc.details).getBoxArt(app).use { BitmapFactory.decodeStream(it) }?.asImageBitmap()
+            }.getOrNull()?.also { art.put(key, it) }
+        }
+    }
+}

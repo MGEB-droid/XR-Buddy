@@ -1,0 +1,149 @@
+# Building and how it works
+
+## Modules
+
+| Module | What it is |
+|---|---|
+| `app` | Phone UI (Compose), session state machine, Glasses Home, trackpad, lock mode, SBS player, depth models, foreground service |
+| `shell` | Shizuku `UserService` running as the shell uid: input injection per display, `wm` / `am` / `settings` commands, SurfaceControl panel power. AIDL contract in `IShellService.aidl` |
+| `glasses-sdk` | `GlassesController` over a `VitureLink`: XR Buddy's own Gen2 USB protocol (`HidLink`, see [VITURE-PROTOCOL.md](VITURE-PROTOCOL.md)) or, when present, a JNI bridge over VITURE's `libglasses` 2.4.0 (`SdkLink`). Also the `XrGlasses` interface and the display-only implementation for other glasses |
+| `moonlight` | The Moonlight / Artemis client, built as a library from the `third_party/artemis` submodule (a fork of [ClassicOldSong/moonlight-android](https://github.com/ClassicOldSong/moonlight-android), GPL-3.0) |
+
+## Requirements
+
+- Android Studio 2025.3+ / AGP 9.1 (built-in Kotlin), JDK 21, NDK 27.3.13750724, CMake 3.22.1.
+- Clone with submodules: `git clone --recursive`, or `git submodule update --init --recursive` in an
+  existing checkout (Artemis has nested submodules of its own).
+- VITURE's proprietary `libglasses.so` is **optional** and not committed. Without it the build drives
+  the Beast with XR Buddy's own protocol and greys out what only the SDK does (the IMU diagnostics,
+  VITURE models other than the Beast); camera peek uses XR Buddy's own UVC capture. With it, copy the library from the VITURE
+  Android SDK zip to `glasses-sdk/src/main/jniLibs/arm64-v8a/libglasses.so` and its `include/*.h` to
+  `glasses-sdk/src/main/cpp/include/` (both git-ignored); the JNI bridge is then built and the SDK is
+  used by default ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) has the steps for users). After adding or removing the SDK files, delete `glasses-sdk/.cxx` (CMake caches
+  the choice). The diag
+  `glasses:link:hid|sdk|auto` switches between the two at the next connect.
+- On the phone: [Shizuku](https://github.com/RikkaApps/Shizuku/releases) started via Wireless debugging.
+
+## Build and install
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+.\gradlew.bat :app:assembleDebug
+adb install -r -t app\build\outputs\apk\debug\app-debug.apk
+```
+
+The debug build is `dev.nargarnd.xrbuddy.debug`, named "XR Buddy debug": it installs next to the
+release (`dev.nargarnd.xrbuddy`) and keeps its own settings and setup (Shizuku, the volume-keys
+service). Only one of the two drives the glasses at a time (`session/SiblingBuild.kt`):
+
+- A build holds the glasses from a session start until Stop or an unplug, across the restarts in
+  between (canvas switches).
+- On plug-in only the release starts by itself. The debug build starts when asked (Start, diag
+  `start`, the smoke test) and takes the glasses from the release, which stops its session.
+- The release never takes them back: while the debug build holds them its Start is greyed out with
+  the reason, and it doesn't start by itself. Stop the debug session to use the release again.
+- The build that doesn't hold the glasses opens no USB link to them (its commands would fail, or
+  take the interface from the other build), from its first moment until the other build answers.
+  A link it opened while it was allowed (its main screen reads the glasses' values) is closed as
+  soon as it learns that the other build took the glasses, before it answers the other build.
+- A build asks the other one only while the other's process runs, which the shell tells (`pidof`).
+  Asking would start a stopped build, and it could then start a session. A stopped build counts as
+  not holding the glasses. Without Shizuku in the asking build the shell can't tell, and it asks.
+- Diag `sibling` logs what each build says, whether the other build runs (`running=`), and how long
+  that check took.
+
+The glasses occupy the only USB-C port, so adb runs over Wireless debugging (`adb pair`, `adb connect`;
+`adb mdns services` shows the phone's current port). If HyperOS rejects `adb install`, enable
+Developer options → "Install via USB", or push the APK to `/sdcard/Download` and install it from the
+file manager.
+
+## Release builds
+
+`:app:assembleRelease` signs with the key named in `keystore.properties` at the repository root
+(git-ignored; the keystore itself lives outside the repo). Without that file the APK is unsigned.
+
+```
+storeFile=C:/path/to/xrbuddy-release.jks
+storePassword=...
+keyAlias=xrbuddy
+keyPassword=...
+```
+
+A release build stops while VITURE's `libglasses.so` is in `glasses-sdk`, so a published APK can't
+carry the proprietary SDK: move it and `glasses-sdk/src/main/cpp/include/` aside and delete
+`glasses-sdk/.cxx` first. `-PwithVitureSdk` lets a private release build keep it. The diag receiver
+only answers in debug builds.
+
+The APK carries Google's two LiteRT libraries for Qualcomm NPUs (`libLiteRtDispatch_Qualcomm.so`,
+`libLiteRtCompilerPlugin_Qualcomm.so`, Apache-2.0), but never Qualcomm's own QNN runtime: its
+licence doesn't fit GPL-3.0. Users who want AI 3D on the NPU supply it themselves (Settings › 3D and
+HUD › Faster AI 3D on the NPU), and every build fails if a `libQnn*.so` reaches its native
+libraries.
+
+## AI 3D on the Snapdragon NPU
+
+`media/depth/NpuRuntime` sets up Qualcomm's runtime once, from `qnn-runtime-<version>.aar` (Maven
+Central), downloaded by the app with Android's download manager or picked by the user:
+
+1. The file's SHA-256 must be in `NpuRuntime.RELEASES`, before anything in it is opened: native
+   code in the app's process could use its Shizuku connection. A new release needs a test on a phone
+   and its hash added there.
+2. The libraries for the chip's Hexagon version (`Build.SOC_MODEL`) go to `no_backup/npu/<version>/`
+   with Google's two, copied from the APK: LiteRT takes one folder for both.
+3. Both depth models are compiled for the NPU into LiteRT's compile cache (`no_backup/npu-cache`,
+   environment option 18, `kLiteRtEnvOptionTagCompilerCacheDir`, set through the native call behind
+   `Environment.create` because the Kotlin API doesn't name it), and each model's output is
+   compared with the GPU's on a fixed picture. Only then is the setup recorded: a setup cut short
+   is resumed from a finished download, or cleaned up at the next start.
+
+`DepthEngine` then runs on the NPU when its model is compiled for this runtime, phone build and app
+build, and its cache file is there. Otherwise (after a system or app update) it starts on the GPU,
+compiles in the background and switches (`Depth: switched to the NPU`); any NPU error falls back to
+the GPU. If the compile-cache option can't be set (a LiteRT update), the NPU isn't used at all:
+compiling at every start would hold up depth for about 9 s. On the POCO F8 Ultra (SM8850):
+setup about 25 s from the tap, 234 MB kept; the model loads from the cache in about 0.1 s and runs
+in 16–19 ms against 31 ms on the GPU.
+
+## How a session works
+
+1. Glasses plugged in → external display appears → `SessionManager` waits for the Shizuku service.
+2. `DisplayConfig` sets density 240 and letterboxing on the glasses display and journals the previous values.
+3. `GlassesController` puts the Beast into native mode, applies the chosen canvas and refresh rate,
+   on-glasses 3DoF, and recenters.
+4. `GlassesHomeActivity` is launched on the glasses display and stays resident (without a task there
+   HyperOS mirrors the phone). Apps start from it with `am start --display N` through the shell service.
+5. `GlassesAudio` makes the glasses' DisplayPort audio Android's preferred output for media, through
+   the shell service (shell holds `MODIFY_AUDIO_ROUTING`), when the glasses offer it: their USB audio
+   crackles on some phones. It is removed 5 s after the session ends. Diag `audio`.
+6. Unplugging restores everything from the journal; a stale journal is restored on the next start.
+7. The foreground service stays up while the glasses are on USB, so a display re-plug (canvas or
+   refresh change) resumes the session by itself. On Android 17 (HyperOS) such a re-plug lasts
+   about 1.1 s and the display comes back under the same id: `GlassesDisplayMonitor` reports it as
+   the same display with a higher `plug` count, and the session restarts on that. Should a canvas
+   switch bring no display event at all, the session restarts 4 s after the glasses report the new
+   canvas, when its look no longer fits.
+
+## Debugging over adb (debug builds)
+
+```powershell
+adb shell am broadcast -n dev.nargarnd.xrbuddy.debug/dev.nargarnd.xrbuddy.session.DiagReceiver -a dev.nargarnd.xrbuddy.DIAG --es check info
+adb logcat --pid=$(adb shell pidof dev.nargarnd.xrbuddy.debug) -s XrBuddy
+```
+
+The class name is written out: the debug build's id has the `.debug` suffix, its classes don't. Both
+builds log under the tag `XrBuddy`, so `--pid` keeps the debug build's lines only; the release's
+are `adb logcat --pid=$(adb shell pidof dev.nargarnd.xrbuddy) -s XrBuddy`. Test clips go in the debug
+build's own storage, `/data/user/0/dev.nargarnd.xrbuddy.debug/files/test/`.
+
+The list of checks (display-mode probes, IMU tests, canvas, presets, SBS playback) is in
+[SDK-VERIFICATION.md](SDK-VERIFICATION.md). The regression smoke test and how changes for other
+hardware are checked are in [TESTING-OTHER-DEVICES.md](TESTING-OTHER-DEVICES.md).
+
+## UI
+
+"Calm cockpit": one hero card with the primary action on the phone, Setup / Settings / Diagnostics
+behind rows, three big navigation circles on the trackpad, clock and running list on the left of
+Glasses Home. Mockups in `docs/design/`; palette and shared controls in
+`app/src/main/java/dev/nargarnd/xrbuddy/ui/theme/XrTheme.kt`.
+
+More: [DESIGN.md](DESIGN.md) · [SDK-NOTES.md](SDK-NOTES.md) · [SUPPORTED-DEVICES.md](SUPPORTED-DEVICES.md) · [Issues](https://github.com/Nargarnd/XR-Buddy/issues)

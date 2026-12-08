@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-feature android:name="android.hardware.usb.host" android:required="true" />
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <!-- Cursor overlay window on the glasses display. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Calls while locked. -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- SBS video: keep the phone (and so the glasses display) awake while a film plays. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- USB access to the glasses' UVC camera (granted through the shell service). -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- Guided setup, manual fallback: the system "stop optimising battery" dialog. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Glasses Home lists every launchable app; the guided setup checks Shizuku is installed. -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <!-- The other build (release or debug): only one of the two drives the glasses at a time. -->
+        <package android:name="${siblingId}" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".XrBuddyApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.XrBuddy">
+
+        <!-- Phone-side control UI. Also the target of the USB attach intent for VITURE glasses. -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
+        </activity>
+
+        <!-- Phone-as-trackpad surface (phone display). -->
+        <activity
+            android:name=".trackpad.TrackpadActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.trackpad"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@style/Theme.XrBuddy" />
+
+        <!-- Launcher that lives on the glasses display (root task of that display). -->
+        <activity
+            android:name=".home.GlassesHomeActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.home"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
+            android:theme="@style/Theme.XrBuddy.Home" />
+
+        <!-- SBS video surface on the glasses display (state and controls live in SbsSession). -->
+        <activity
+            android:name=".desktop.Desktop3DActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.desktop3d"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
+            android:theme="@style/Theme.XrBuddy.Home" />
+
+        <activity
+            android:name=".media.SbsPlayerActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.player"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
+            android:theme="@style/Theme.XrBuddy.Home" />
+
+        <!-- Moonlight library on the glasses (Artemis' stream screens share its task). -->
+        <activity
+            android:name=".moonlight.MoonlightActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.moonlight"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden"
+            android:theme="@style/Theme.XrBuddy.Home" />
+
+        <service
+            android:name=".session.SessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the XR glasses session (display configuration, trackpad, lock) alive while the glasses are connected." />
+        </service>
+
+        <!-- Key filtering only (volume keys while the panel is off). -->
+        <service
+            android:name=".session.KeyAccessibilityService"
+            android:exported="true"
+            android:label="@string/key_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_key_service" />
+        </service>
+
+        <service
+            android:name=".session.SessionTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_glasses_glyph"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- adb-driven verification checks; the receiver ignores everything in release builds. -->
+        <receiver
+            android:name=".session.DiagReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.nargarnd.xrbuddy.DIAG" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Asked by the other build (release or debug) whether this one holds the glasses; answers
+             no one else (SiblingBuild). -->
+        <provider
+            android:name=".session.SiblingProvider"
+            android:authorities="${applicationId}.sibling"
+            android:exported="true" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+</manifest>

@@ -1,0 +1,1442 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.content.Context
+import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.hardware.display.DisplayManager
+import android.os.BatteryManager
+import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.provider.Settings
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.glasses.GlassesController
+import dev.nargarnd.xrbuddy.glasses.Viture
+import dev.nargarnd.xrbuddy.desktop.Desktop3D
+import dev.nargarnd.xrbuddy.media.SbsSession
+import dev.nargarnd.xrbuddy.shell.ShellClient
+import dev.nargarnd.xrbuddy.trackpad.CursorOverlay
+import dev.nargarnd.xrbuddy.trackpad.PointerController
+import dev.nargarnd.xrbuddy.trackpad.TrackpadActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import dev.nargarnd.xrbuddy.glasses.XrGlasses
+
+/**
+ * The session state machine.
+ *
+ *   Idle ──(glasses display appears, auto-start on)──▶ Starting ──▶ Active
+ *   Active ──(display removed / Stop)──▶ Restoring ──▶ Idle
+ *
+ * Starting = wait for the shell service, configure the display, put the Beast in standard mode,
+ * launch Glasses Home, raise the foreground service, create the pointer + cursor overlay.
+ */
+class SessionManager(
+    private val context: Context,
+    private val shell: ShellClient,
+    private val displays: GlassesDisplayMonitor,
+    private val glasses: XrGlasses,
+    /** VITURE-only settings (SDK log level, display-mode probes), whichever glasses are in use. */
+    private val viture: GlassesController,
+    /** The other XR Buddy build installed next to this one, if any ([SiblingBuild]). */
+    private val siblingBuild: SiblingBuild,
+    private val log: (String) -> Unit,
+) {
+    sealed interface State {
+        data object Idle : State
+        data class Starting(val displayId: Int, val step: String) : State
+        /**
+         * [displayId] is the glasses display; [workDisplayId] is where apps, Glasses Home and the
+         * pointer live: the same display normally, the virtual display of the 3D desktop otherwise.
+         */
+        data class Active(val displayId: Int, val workDisplayId: Int = displayId, val plainWork: Boolean = false) : State {
+            /** Apps run on the 3D desktop's (or HUD's) virtual display. */
+            val desktop3d get() = workDisplayId != displayId && !plainWork
+        }
+        data object Restoring : State
+        data class Error(val message: String) : State
+    }
+
+    /** When the glasses USB control link is held open (callbacks only arrive while it is). */
+    enum class LinkPolicy { OnDemand, DuringSession, Always }
+
+    data class Settings(
+        val autoStart: Boolean = true,
+        val applyGlassesMode: Boolean = true,
+        val openTrackpadOnStart: Boolean = true,
+        /** Pointer speed multiplier (0.5 .. 2). */
+        val pointerSpeed: Float = 1f,
+        /** Scroll speed multiplier (0.5 .. 2). */
+        val scrollSpeed: Float = 1f,
+        /** Dim the phone panel while the trackpad is in front (the glasses are the screen that matters). */
+        val dimTrackpad: Boolean = true,
+        /** Use Xiaomi's RecentsActivity on the glasses instead of the running-apps row. */
+        val useXiaomiRecents: Boolean = false,
+        /** Flattened ComponentName of an app to open on the glasses right after Glasses Home, or null. */
+        val launchOnConnect: String? = null,
+        /** Glasses USB control link: on demand, held while a session runs (default), or always. */
+        val linkPolicy: LinkPolicy = LinkPolicy.DuringSession,
+        /** libglasses log level mirrored into the app log (0 off, 1 errors, 2 info, 3 debug). */
+        val sdkLogLevel: Int = Viture.LOG_ERROR,
+        /** What the glasses display is: Standard 1920x1200, UltraWide or 3D SBS 3840x1200. */
+        val canvas: Canvas = Canvas.Standard,
+        /** 1920x1200 @120 Hz instead of @60 for the standard canvas (verified; a switch re-plugs the display, see [setRefresh120]). */
+        val refresh120: Boolean = true,
+        /** Draw the cursor overlay on the glasses (off = no cursor, for audio A/B testing). */
+        val drawCursor: Boolean = true,
+        /** In a session, media plays on the glasses' DisplayPort audio when they offer it ([GlassesAudio]). */
+        val displayAudio: Boolean = true,
+        val display: DisplayConfig.Prefs = DisplayConfig.Prefs(),
+        /** 3D desktop: apps on a virtual display shown in stereo (needs the 3D SBS canvas). */
+        val desktop3d: Boolean = false,
+        /** The 3D desktop runs the game depth profile (DisplayMode.Game3D). */
+        val desktopGame: Boolean = false,
+        /** Depth strength of the 3D desktop; UI text reads best at Weak. */
+        val desktopStrength: SbsSession.Strength = SbsSession.Strength.Weak,
+        /** Canvas to go back to when the 3D desktop is turned off. */
+        val desktopRevertCanvas: Canvas = Canvas.Standard,
+        /** HUD mode: apps on a virtual display drawn as neon outlines (Standard canvas; excludes the 3D desktop). */
+        val hud: Boolean = false,
+        /** HUD colour, ARGB. Mint green by default. */
+        val hudColor: Int = HUD_MINT,
+        /** HUD fill tint (share of the original brightness kept), 0..0.3. */
+        val hudFill: Float = 0.06f,
+        /** HUD glow strength, 0..1. */
+        val hudGlow: Float = 0.40f,
+        /** HUD wide-stroke fill opacity, 0..1 (0 = outlines only, 1 = solid). */
+        val hudStroke: Float = 0.25f,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
+    private val displayConfig = DisplayConfig(context, log)
+    private val displayManager = context.getSystemService(DisplayManager::class.java)
+    val launcher = AppLauncher(context, log)
+    val lock = LockController(context, shell, log)
+    val calls = CallMonitor(context, shell, log)
+    /** Media on the glasses' DisplayPort audio during a session. */
+    val audio = GlassesAudio(context, shell, log) { !holding && sibling.mayHoldGlasses() }
+    /** Pass-through camera on the glasses display (prototype). */
+    val camera = CameraPeek(context, shell, log).apply { onWindows = { overlay?.bringToFront() } }
+    private var callOverlay: CallOverlay? = null
+    private var runningOverlay: RunningAppsOverlay? = null
+
+    /** The other XR Buddy build (release or debug): only one drives the glasses at a time. */
+    val sibling: SiblingBuild get() = siblingBuild
+
+    /** This build holds the glasses ([holding]), for the glasses link's check (XrBuddyApp). */
+    val holdsGlasses: Boolean get() = holding
+
+    /**
+     * This build holds the glasses (see [SiblingBuild]): from a session start until a requested stop
+     * or an unplug, across the restarts in between. The other build is told of every change.
+     */
+    @Volatile private var holding = false
+        set(value) {
+            if (field == value) return
+            field = value
+            scope.launch(siblingIo) { sibling.tell(value) }
+        }
+
+    /** One call to the other build at a time, so its view of [holding] follows the order of changes. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val siblingIo = Dispatchers.IO.limitedParallelism(1)
+
+    private val _state = MutableStateFlow<State>(State.Idle)
+    val state: StateFlow<State> = _state
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<Settings> = _settings
+
+    /** Native display modes probed from Diagnostics: code -> accepted by this firmware. */
+    private val _probedModes = MutableStateFlow(loadProbedModes())
+    val probedModes: StateFlow<Map<Int, Boolean>> = _probedModes
+
+    /** Pointer on the glasses display; non-null only while Active. */
+    var pointer: PointerController? = null
+        private set
+    private var overlay: CursorOverlay? = null
+
+    /** The 3D desktop; running only while a session is Active with [State.Active.desktop3d]. */
+    val desktop = Desktop3D(context, shell, log).apply { onGone = { onDesktopGone() } }
+    private val desktopFailures = ArrayDeque<Long>()
+
+    /**
+     * Turns the 3D desktop on or off. Either way the session restarts: a switch to or from the 3D SBS
+     * canvas restarts it through the display (re-plugged or resized) or, when the display stays as
+     * it is, through [restartIfLookStale]; when no canvas change is needed it is restarted here. The
+     * setting persists, so every later session with the glasses in 3D SBS starts as a 3D desktop.
+     */
+    fun setDesktop3D(on: Boolean) {
+        val s = _settings.value
+        if (s.desktop3d == on) return
+        switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS
+        scope.launch {
+            rememberAppsForSwitch()
+            switchDesktop(s, on)
+        }
+    }
+
+    /**
+     * Until this uptime a desktop switch is in flight: the renderer closing is expected then (the
+     * canvas re-plug takes it down a few seconds before the display itself goes), not a failure.
+     * Cleared once a session starts in the new mode.
+     */
+    private var switchingUntil = 0L
+    private val switching get() = android.os.SystemClock.uptimeMillis() < switchingUntil
+
+    /** Apps open on the current work display, reopened on the new one after a desktop switch. */
+    private var carryOver: List<android.content.ComponentName> = emptyList()
+
+    private suspend fun rememberAppsForSwitch() {
+        val id = (_state.value as? State.Active)?.workDisplayId ?: return
+        val service = shell.service ?: return
+        carryOver = withContext(Dispatchers.IO) {
+            runCatching { TaskLister.runningOnDisplay(service, id, PhoneProfile.notRunningApps(context)) }
+                .getOrDefault(emptyList()).map { it.component }
+        }
+        if (carryOver.isNotEmpty()) log("Desktop switch: will reopen ${carryOver.joinToString { it.packageName }}")
+    }
+
+    private fun switchDesktop(s: Settings, on: Boolean) {
+        val now = glasses.currentCanvas ?: s.canvas
+        if (on) {
+            if (s.hud) log("HUD mode off (the 3D desktop replaces it)")
+            updateSettings { it.copy(desktop3d = true, hud = false, desktopRevertCanvas = if (now != Canvas.Sbs3D) now else it.desktopRevertCanvas) }
+            log("3D desktop on" + if (now != Canvas.Sbs3D) "; switching the glasses to 3D SBS" else "")
+            if (now != Canvas.Sbs3D) canvasTo(Canvas.Sbs3D) else restartSession()
+        } else {
+            updateSettings { it.copy(desktop3d = false) }
+            val back = s.desktopRevertCanvas
+            log("3D desktop off" + if (now == Canvas.Sbs3D && back != Canvas.Sbs3D) "; canvas back to ${back.label}" else "")
+            if (now == Canvas.Sbs3D && back != Canvas.Sbs3D) canvasTo(back) else restartSession()
+        }
+    }
+
+    /**
+     * Canvas picked by the user (Glasses panel). The bare 3D SBS canvas is no use for anything but
+     * SBS video, which switches it by itself, so picking it means the 3D desktop; picking another
+     * canvas while the desktop is on turns the desktop off and lands on that canvas.
+     */
+    fun selectCanvas(canvas: Canvas) {
+        when {
+            canvas == Canvas.Sbs3D -> setDesktop3D(true)
+            _settings.value.desktop3d -> {
+                updateSettings { it.copy(desktopRevertCanvas = canvas) }
+                setDesktop3D(false)
+            }
+            canvas == Canvas.UltraWide && _settings.value.hud -> {
+                // HUD lives on the Standard canvas only; the re-plug restarts the session without it.
+                log("HUD mode off (UltraWide canvas)")
+                updateSettings { it.copy(hud = false) }
+                canvasTo(canvas)
+            }
+            else -> canvasTo(canvas)
+        }
+    }
+
+    /** What the glasses show: the one choice behind the trackpad's Mode button. */
+    enum class DisplayMode(val label: String, val short: String = label) {
+        Standard("Standard"), Wide("Wide"), Desktop3D("3D"), Game3D("3D Game"), Hud("HUD")
+    }
+
+    fun displayMode(s: Settings = _settings.value, canvas: Canvas? = glasses.currentCanvas): DisplayMode = when {
+        s.hud -> DisplayMode.Hud
+        s.desktop3d -> if (s.desktopGame) DisplayMode.Game3D else DisplayMode.Desktop3D
+        canvas == Canvas.UltraWide -> DisplayMode.Wide
+        else -> DisplayMode.Standard
+    }
+
+    /**
+     * Why the glasses in use can't show [mode], for a greyed-out mode button; null when they can.
+     * Glasses whose canvas the app can't switch (no SDK) show what their own buttons chose.
+     */
+    fun unavailableReason(mode: DisplayMode): String? {
+        val canvas = when (mode) {
+            DisplayMode.Standard, DisplayMode.Hud -> Canvas.Standard
+            DisplayMode.Wide -> Canvas.UltraWide
+            DisplayMode.Desktop3D, DisplayMode.Game3D -> Canvas.Sbs3D
+        }
+        // The 3D modes also need a phone that runs the depth model fast enough.
+        val depth = when (mode) {
+            DisplayMode.Desktop3D -> dev.nargarnd.xrbuddy.media.depth.DepthPerf.tooSlow(dev.nargarnd.xrbuddy.media.depth.DepthEngine.Profile.Video)
+            DisplayMode.Game3D -> dev.nargarnd.xrbuddy.media.depth.DepthPerf.tooSlow(dev.nargarnd.xrbuddy.media.depth.DepthEngine.Profile.Game)
+            else -> null
+        }
+        if (depth != null) return depth
+        if (canvas in glasses.capabilities.value.canvases || glasses.currentCanvas == canvas) return null
+        val name = glasses.state.value.marketName.ifEmpty { "the glasses" }
+        return when (canvas) {
+            Canvas.Standard -> "Switch to 2D with the buttons on $name"
+            Canvas.UltraWide -> "Ultrawide is set with the buttons on $name"
+            Canvas.Sbs3D -> "Switch to 3D (side by side) with the buttons on $name"
+        }
+    }
+
+    /** Switches to [mode]; the canvas, 3D desktop and HUD follow (the session restarts as needed). */
+    fun setDisplayMode(mode: DisplayMode) {
+        if (mode == displayMode()) return
+        unavailableReason(mode)?.let { log("${mode.label} not available: $it"); return }
+        when (mode) {
+            DisplayMode.Standard -> if (_settings.value.hud) setHud(false) else selectCanvas(Canvas.Standard)
+            DisplayMode.Wide -> selectCanvas(Canvas.UltraWide)
+            DisplayMode.Desktop3D -> setDesktopProfile(game = false)
+            DisplayMode.Game3D -> setDesktopProfile(game = true)
+            DisplayMode.Hud -> setHud(true)
+        }
+    }
+
+    /**
+     * 3D desktop with the video or the game depth profile. From another mode it turns the desktop on;
+     * between the two profiles the session restarts so the renderer reopens with the other model.
+     */
+    private fun setDesktopProfile(game: Boolean) {
+        val s = _settings.value
+        if (!s.desktop3d) {
+            updateSettings { it.copy(desktopGame = game) }
+            setDesktop3D(true)
+            return
+        }
+        if (s.desktopGame == game) return
+        switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS
+        scope.launch {
+            rememberAppsForSwitch()
+            updateSettings { it.copy(desktopGame = game) }
+            log(if (game) "3D desktop: game profile" else "3D desktop: video profile")
+            restartSession()
+        }
+    }
+
+    fun setDesktopStrength(strength: SbsSession.Strength) {
+        updateSettings { it.copy(desktopStrength = strength) }
+        if (desktop.displayId >= 0 && !_settings.value.hud) desktop.setLook(Desktop3D.Look.Stereo(strength, _settings.value.desktopGame))
+    }
+
+    /**
+     * HUD mode on or off. It runs on the Standard canvas: turning it on from 3D SBS or UltraWide
+     * switches the canvas (the re-plug restarts the session), otherwise the session is restarted
+     * here. Turning it on turns the 3D desktop off; the two never run together.
+     */
+    fun setHud(on: Boolean) {
+        val s = _settings.value
+        if (s.hud == on) return
+        switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS
+        scope.launch {
+            rememberAppsForSwitch()
+            val now = glasses.currentCanvas ?: s.canvas
+            if (on) {
+                if (s.desktop3d) log("3D desktop off (HUD mode replaces it)")
+                updateSettings { it.copy(hud = true, desktop3d = false) }
+                log("HUD mode on" + if (now != Canvas.Standard) "; switching the glasses to Standard" else "")
+                if (now != Canvas.Standard) canvasTo(Canvas.Standard) else restartSession()
+            } else {
+                updateSettings { it.copy(hud = false) }
+                log("HUD mode off")
+                restartSession()
+            }
+        }
+    }
+
+    /**
+     * 60 or 120 Hz on the Standard canvas. The Beast re-plugs the display for it (on the
+     * POCO F8 Ultra with Android 17 the link drops 0.1 s after the command for about 1.1 s, with
+     * head tracking on Anchor, Follow or Off alike), so the session restarts. The apps open on the
+     * glasses are remembered first and reopened afterwards, as for a mode switch.
+     */
+    fun setRefresh120(on: Boolean) {
+        if ((refreshTarget ?: _settings.value.refresh120) == on) return
+        // A re-plug follows only where the command is sent: glasses that take it, on USB, in a
+        // session on the Standard canvas (the one canvas with a 120 Hz variant). Otherwise the
+        // choice is stored for later and nothing is remembered that no restart would pick up.
+        val replug = _state.value is State.Active && (glasses.currentCanvas ?: _settings.value.canvas) == Canvas.Standard &&
+            glasses.capabilities.value.refresh120 && glasses.usbPresent.value
+        if (!replug) { refreshTarget = null; updateSettings { it.copy(refresh120 = on) }; return }
+        val waiting = refreshTarget != null
+        refreshTarget = on
+        if (waiting) return // the job below has not sent anything yet and takes the newest choice
+        switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS
+        scope.launch {
+            rememberAppsForSwitch()
+            val target = refreshTarget ?: return@launch
+            refreshTarget = null
+            if (target == _settings.value.refresh120) { carryOver = emptyList(); switchingUntil = 0L; return@launch }
+            log("Refresh rate: ${if (target) 120 else 60} Hz; expect a display re-plug")
+            updateSettings { it.copy(refresh120 = target) }
+        }
+    }
+
+    /** The refresh rate asked for while [setRefresh120] is still listing the open apps; null otherwise. */
+    private var refreshTarget: Boolean? = null
+
+    /** HUD colour (ARGB), fill, glow and wide-stroke fill; each null keeps its value. Applied live while HUD mode runs. */
+    fun setHudStyle(color: Int? = null, fill: Float? = null, glow: Float? = null, stroke: Float? = null) {
+        updateSettings {
+            it.copy(
+                hudColor = color ?: it.hudColor,
+                hudFill = (fill ?: it.hudFill).coerceIn(0f, 0.3f),
+                hudGlow = (glow ?: it.hudGlow).coerceIn(0f, 1f),
+                hudStroke = (stroke ?: it.hudStroke).coerceIn(0f, 1f),
+            )
+        }
+        if (desktop.displayId >= 0 && _settings.value.hud) desktop.setLook(Desktop3D.Look.Hud(hudStyle()))
+    }
+
+    private fun hudStyle() = _settings.value.let { dev.nargarnd.xrbuddy.media.HudStyle(it.hudColor, it.hudFill, it.hudGlow, it.hudStroke, hudDebugPolarity) }
+
+    /** Debug (DiagReceiver): show the HUD's polarity map instead of the HUD. Not persisted. */
+    var hudDebugPolarity = false
+        set(value) {
+            field = value
+            if (desktop.displayId >= 0 && _settings.value.hud) desktop.setLook(Desktop3D.Look.Hud(hudStyle()))
+        }
+
+    /**
+     * A mode change's canvas switch. While the other build holds the glasses ([SiblingBuild]) it is
+     * not sent: the setting is kept for this build's next session.
+     */
+    private fun canvasTo(canvas: Canvas) {
+        if (!holding && sibling.holds.value) log("Canvas ${canvas.label} kept for the next session: ${sibling.name} holds the glasses")
+        else glasses.setCanvas(canvas)
+    }
+
+    /** Stops and starts the session on the same glasses display (a mode change that needs no re-plug). */
+    private fun restartSession() {
+        scope.launch {
+            if (displays.display.value == null) return@launch
+            restartNow()
+        }
+    }
+
+    /**
+     * Stops the session and starts it on the glasses display as it is after the stop. A display that
+     * went away meanwhile (a re-plug under way) is waited for: the monitor reports a short absence
+     * as no change at all, so nothing else would start the session again.
+     */
+    private suspend fun restartNow() {
+        stopSession()
+        val info = settledDisplay() ?: run { log("Session restart: the glasses display did not come back"); return }
+        startSession(info)
+    }
+
+    /**
+     * The glasses display once DisplayManager has it (the monitor keeps a removed one for a moment)
+     * and no start or stop is under way; null when that takes longer than [RESTART_WAIT_MS].
+     */
+    private suspend fun settledDisplay(): GlassesDisplayMonitor.Info? = withTimeoutOrNull(RESTART_WAIT_MS) {
+        fun present() = displays.display.value?.takeIf { displayManager.getDisplay(it.displayId)?.isValid == true }
+        var d = present()
+        while (d == null || _state.value is State.Starting || _state.value is State.Restoring) { delay(250); d = present() }
+        d
+    }
+
+    /** The desktop lost its renderer or surface. Restart it, but give up after repeated failures. */
+    private fun onDesktopGone() = scope.launch {
+        // The renderer also dies when the glasses display goes (re-plug, unplug); stopping the
+        // session is handled by the display collector then, and restarting here would race it.
+        // The monitor confirms a removal after a short delay, so look again once that has passed.
+        if (switching) return@launch
+        val before = _state.value as? State.Active ?: return@launch
+        delay(2_000)
+        val s = _state.value as? State.Active ?: return@launch
+        if (s != before || displays.display.value?.displayId != s.displayId) return@launch
+        val now = android.os.SystemClock.uptimeMillis()
+        desktopFailures.addLast(now)
+        while (desktopFailures.isNotEmpty() && now - desktopFailures.first() > 60_000) desktopFailures.removeFirst()
+        if (desktopFailures.size > 2) {
+            log("3D desktop keeps failing; turning it off")
+            desktopFailures.clear()
+            setDesktop3D(false)
+        } else {
+            log("3D desktop lost its renderer; restarting the session")
+            restartSession()
+        }
+    }
+
+    fun updateSettings(transform: (Settings) -> Settings) {
+        _settings.value = transform(_settings.value).also(::saveSettings)
+        applyLinkPolicy()
+        viture.setSdkLogLevel(_settings.value.sdkLogLevel)
+        glasses.setPrefer120Hz(_settings.value.refresh120)
+    }
+
+    /** Translates [Settings.linkPolicy] plus the session state into the controller's idle release. */
+    private fun applyLinkPolicy() {
+        val s = _state.value
+        glasses.releaseWhenIdle = when (_settings.value.linkPolicy) {
+            LinkPolicy.OnDemand -> true
+            LinkPolicy.Always -> false
+            LinkPolicy.DuringSession -> s !is State.Active && s !is State.Starting
+        }
+    }
+
+    fun start() {
+        lock.onLocked = { focusGlassesDisplay() }
+        viture.setSdkLogLevel(_settings.value.sdkLogLevel)
+        applyLinkPolicy()
+        scope.launch { _state.collect { applyLinkPolicy() } }
+        audio.start(
+            inSession = _state.map { it is State.Active || it is State.Starting }.stateIn(scope, SharingStarted.Eagerly, false),
+            enabled = _settings.map { it.displayAudio }.stateIn(scope, SharingStarted.Eagerly, _settings.value.displayAudio),
+            shellReady = shell.state.map { it is ShellClient.State.Ready }.stateIn(scope, SharingStarted.Eagerly, false),
+        )
+        glasses.setPrefer120Hz(_settings.value.refresh120)
+        glasses.preferredDisplayMode = _settings.value.canvas.code(_settings.value.refresh120)
+        glasses.onPreferredDisplayModeChanged = { mode -> Canvas.of(mode)?.let { c -> updateSettings { it.copy(canvas = c) } } }
+        viture.onProbeResult = { code, accepted ->
+            _probedModes.value = (_probedModes.value + (code to accepted)).also(::saveProbedModes)
+        }
+        calls.start()
+        // Incoming call while a session is active: card on the glasses; volume keys answer/reject.
+        scope.launch {
+            calls.state.collectLatest { c ->
+                if (c.phase == CallMonitor.Phase.Ringing && _state.value is State.Active) showCallCard() else hideCallCard()
+            }
+        }
+        // Glasses taken off (wear sensor, if the firmware reports it): unlock the phone.
+        scope.launch {
+            var last = -1
+            glasses.state.collectLatest { g ->
+                if (last == 1 && g.wearStatus == 0 && lock.locked.value) lock.unlock("glasses taken off")
+                last = g.wearStatus
+            }
+        }
+        // The glasses report another canvas: tell a camera that is on whether it now draws one view
+        // or two eyes. The display event that follows restarts the session; should none come
+        // (UltraWide and 3D SBS have the same size), restart a session the switch left behind.
+        scope.launch {
+            glasses.state.map { it.displayMode }.distinctUntilChanged().collectLatest {
+                camera.setStereo(stereoCanvas())
+                delay(CANVAS_SETTLE_MS)
+                withContext(NonCancellable) { restartIfLookStale() }
+            }
+        }
+        // Low battery: never leave the panel off.
+        context.registerReceiver(object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
+                val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                if (scale > 0 && level * 100 / scale <= 10 && lock.locked.value) lock.unlock("battery low")
+            }
+        }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        // Fail-safe lock: if the shell service goes away while the panel is off, drop the lock. The
+        // power call will fail, but the touch blocker goes and the log says why.
+        scope.launch {
+            shell.state.collectLatest { s ->
+                if (s !is ShellClient.State.Ready && lock.locked.value) lock.unlock("shell service lost")
+            }
+        }
+        scope.launch {
+            // A start or stop here is not cut short by the next display event: collectLatest waits for
+            // the cancelled block, so the next event (the display back after a re-plug) sees its result.
+            displays.display.collectLatest { info ->
+                // Judge the session as a start or stop under way leaves it: an event that arrived in
+                // the middle of one matched no case below and was lost.
+                if (info != null) lastDisplayId = info.displayId
+                sessionMutex.withLock { }
+                val current = _state.value
+                if (info == null && (current is State.Active || current is State.Starting)) {
+                    log("Glasses display removed while session active; restoring")
+                    stopSession()
+                } else if (info == null && current is State.Error) {
+                    // Nothing to recover from any more; a replug gets a clean auto-start. A start that
+                    // failed late may have left Glasses Home or the service behind: take it all down.
+                    stopSession()
+                } else if (info != null && (current is State.Idle || current is State.Error) && _settings.value.autoStart && mayAutoStart()) {
+                    withContext(NonCancellable) { startSession(info) }
+                } else if (info != null && current is State.Active && current.displayId != info.displayId) {
+                    // Samsung (One UI) replaces the display between two 3840-wide canvases (Wide -> 3D)
+                    // without ever reporting it gone: the session would stay on a display that no
+                    // longer exists. Same as a re-plug: restore and start again on the new one.
+                    log("Glasses display replaced ${current.displayId} -> ${info.displayId}; restarting the session")
+                    stopSession()
+                    withContext(NonCancellable) { startSession(info) }
+                } else if (info != null && current is State.Active && current.displayId == info.displayId && sessionPlug != info.plug) {
+                    // A re-plug shorter than the monitor's confirmation: the display is back under the
+                    // same id and was never gone for us, but the renderer overlay and the cursor went
+                    // with the old one (HyperOS then mirrors the phone). On Android 17 every canvas
+                    // or refresh change on the Beast is such a re-plug, about 1.1 s long.
+                    log("Glasses display ${info.displayId} was re-plugged (${info.width}x${info.height} @${"%.0f".format(info.refreshRate)} Hz); restarting the session")
+                    stopSession()
+                    withContext(NonCancellable) { startSession(info) }
+                } else if (info != null && current is State.Active && current.displayId == info.displayId &&
+                    sessionSize != null && sessionSize != info.width to info.height
+                ) {
+                    // A canvas switch usually re-plugs the display, but sometimes it only resizes it in
+                    // place. The session must still restart: Android moved Glasses Home off the display
+                    // (leaving HyperOS to mirror the phone) and the 3D desktop depends on the new size.
+                    log("Glasses display resized ${sessionSize?.let { "${it.first}x${it.second}" }} -> ${info.width}x${info.height}; restarting the session")
+                    stopSession()
+                    withContext(NonCancellable) { startSession(info) }
+                }
+                if (info == null && lastDisplayId >= 0 && glasses.usbPresent.value) reenableDisplay(lastDisplayId)
+            }
+        }
+        // The foreground service outlives the session while the glasses stay on USB: a display
+        // re-plug (mode switch, DP retrain) otherwise leaves the process cached, and Android 16
+        // defers display events to cached processes, so the display never "comes back" for us.
+        scope.launch {
+            combine(_state, displays.display, glasses.usbPresent) { s, d, usb -> Triple(s, d, usb) }.collectLatest { (s, d, usb) ->
+                if (s is State.Idle && d == null && !usb) {
+                    delay(2_000)
+                    context.stopService(Intent(context, SessionService::class.java))
+                }
+            }
+        }
+        // Glasses unplugged: this build no longer holds them. A re-plug keeps VITURE glasses on USB;
+        // display-only glasses are never "on USB", so their display must stay away for a while.
+        scope.launch {
+            combine(displays.display, glasses.usbPresent) { d, usb -> d == null && !usb }.collectLatest { gone ->
+                if (gone) { delay(UNPLUG_MS); holding = false }
+            }
+        }
+        sibling.onOtherHolds = ::closeLinkForSibling
+        refreshSibling()
+        // The volume-key filter is what unlocks a dark phone. Android marks it "crashed" whenever
+        // the process dies (every update), sometimes with the master switch off; a listed but
+        // unbound service is repaired through the shell when the session starts, and before a lock.
+        scope.launch {
+            combine(_state, shell.state, KeyAccessibilityService.connected) { s, sh, c -> Triple(s, sh, c) }.collectLatest { (s, sh, c) ->
+                if (s is State.Active && sh is ShellClient.State.Ready && !c) {
+                    delay(3_000) // a healthy service binds within a second of process start
+                    if (!KeyAccessibilityService.connected.value) repairKeyService()
+                }
+            }
+        }
+        // Glasses plugged in before Shizuku was running (first run: the guided setup starts it): the
+        // auto-start failed then; try once more each time Shizuku becomes ready.
+        scope.launch {
+            shell.state.map { it is ShellClient.State.Ready }.distinctUntilChanged().collect { ready ->
+                val info = displays.display.value
+                val current = _state.value
+                if (ready && info != null && (current is State.Idle || current is State.Error) && _settings.value.autoStart && mayAutoStart()) {
+                    log("Shizuku ready with the glasses already plugged in; starting the session")
+                    startSession(info)
+                }
+            }
+        }
+        // Crash / reboot recovery: a leftover journal is restored as soon as shell is available.
+        scope.launch {
+            combine(shell.state, displays.display) { s, d -> s to d }.collectLatest { (s, d) ->
+                if (s is ShellClient.State.Ready && displayConfig.journal != null &&
+                    _state.value is State.Idle && d == null
+                ) {
+                    log("Found stale display journal; restoring")
+                    withContext(Dispatchers.IO) { displayConfig.restore(s.service) }
+                }
+            }
+        }
+    }
+
+    private var lastDisplayId = -1
+
+    /**
+     * Whether apps may be launched on the glasses display itself. Android 17 lets an external display
+     * host apps only on phones that support desktop mode; elsewhere it mirrors the phone (HyperOS 4
+     * forces `mirror_built_in_display` on) and refuses launches there. Diag `workdisplay:on|off|auto`.
+     */
+    fun glassesHostApps(): Boolean = forceWorkDisplay?.not()
+        ?: (android.os.Build.VERSION.SDK_INT < 37 ||
+            android.provider.Settings.Secure.getInt(context.contentResolver, "mirror_built_in_display", 0) == 0)
+
+    /** Debug override: true = always the virtual work display, false = never, null = automatic. */
+    @Volatile var forceWorkDisplay: Boolean? = null
+
+    private fun lookName(look: Desktop3D.Look) = when (look) {
+        is Desktop3D.Look.Hud -> "HUD"
+        Desktop3D.Look.Plain -> "work display"
+        is Desktop3D.Look.Stereo -> if (look.game) "3D Game" else "3D desktop"
+    }
+
+    /**
+     * How a session on [info] is drawn under the current settings; null = apps on the glasses display.
+     * 3D desktop: apps go to a virtual display rendered in stereo; needs the 3D SBS canvas.
+     * HUD mode: the same, in the Standard canvas through the HUD shader. The two never both run.
+     * Android 17+: the glasses display can't host apps, so every session runs on a virtual display
+     * of the glasses' size shown by an overlay window (Desktop3D.Look.Plain).
+     */
+    private fun lookFor(info: GlassesDisplayMonitor.Info): Desktop3D.Look? = when {
+        _settings.value.desktop3d && info.width >= 3840 -> Desktop3D.Look.Stereo(_settings.value.desktopStrength, _settings.value.desktopGame)
+        _settings.value.hud && info.width < 3840 -> Desktop3D.Look.Hud(hudStyle())
+        !glassesHostApps() -> Desktop3D.Look.Plain
+        else -> null
+    }
+
+    /** What [lookFor] chose when the running session started (kept even if it then failed to start). */
+    private var sessionLook: Desktop3D.Look? = null
+
+    /**
+     * A canvas switch restarts the session through the display: it is re-plugged, replaced or
+     * resized, and the display collector acts on each. This is the fallback for a platform that
+     * sends no display event at all for a switch between UltraWide and 3D SBS (both 3840x1200):
+     * the session would keep the look it had. Called a moment after the glasses report another
+     * canvas: when the session still runs, on the same display, with a look that is no longer the
+     * one to use, it is restarted here.
+     */
+    private suspend fun restartIfLookStale() {
+        // Judge a settled session on a display that is there: a start or stop under way decides with
+        // the settings it finds, and a display that is going usually restarts the session itself.
+        val info = settledDisplay() ?: return
+        val s = _state.value as? State.Active ?: return
+        if (info.displayId != s.displayId) return
+        val wanted = lookFor(info)
+        if (wanted?.let(::lookName) == sessionLook?.let(::lookName)) return
+        log("Glasses canvas changed without a display event; restarting the session for the ${wanted?.let(::lookName) ?: "glasses display"}")
+        restartNow()
+    }
+
+    /**
+     * Where the SBS player opens. The work display when the glasses display can't host apps (Android
+     * 17: in every mode, the HUD's and the 3D desktop's virtual display included); otherwise the
+     * glasses display, where the player sits above the renderer of the 3D desktop or the HUD.
+     */
+    fun appsDisplayId(s: State.Active): Int = if (s.plainWork || !glassesHostApps()) s.workDisplayId else s.displayId
+    /** Set by the app: relaunches the SBS player on a display so it is in front of Glasses Home again. */
+    var bringPlayerToFront: ((displayId: Int) -> Unit)? = null
+
+    /** Size of the glasses display when the current session started; null when no session runs. */
+    private var sessionSize: Pair<Int, Int>? = null
+    /** [GlassesDisplayMonitor.Info.plug] of the glasses display the current session started on. */
+    private var sessionPlug = 0
+    private val powerManager = context.getSystemService(android.os.PowerManager::class.java)
+    private var keyServiceRepairs = 0
+
+    /** Re-enables the accessibility key filter when it is enabled but not bound, or was dropped by a force-stop. */
+    private suspend fun repairKeyService() {
+        if (!KeyAccessibilityService.needsRepair(context)) return
+        if (keyServiceRepairs >= 3) return
+        val service = shell.service ?: return
+        keyServiceRepairs++
+        val why = if (KeyAccessibilityService.isListed(context)) "enabled but not running" else "removed by a force-stop"
+        log("Volume-key service $why; re-enabling it through the shell (try $keyServiceRepairs)")
+        withContext(Dispatchers.IO) {
+            KeyAccessibilityService.repairCommands(context).forEach { cmd -> runCatching { service.exec(cmd) } }
+        }
+    }
+
+    /** Lock mode without the key filter means a dark phone that only three fingers can wake. */
+    /**
+     * Camera peek, on the physical glasses display (over the 3D desktop / HUD too): the next step
+     * of off, small window, full view.
+     */
+    fun stepCamera() {
+        val id = (_state.value as? State.Active)?.displayId ?: run { log("Camera: no session"); return }
+        camera.advance(id, stereoCanvas())
+    }
+
+    /** Camera peek in [size], turning it on if it is off. */
+    fun showCamera(size: PeekLayout.Size) {
+        val id = (_state.value as? State.Active)?.displayId ?: run { log("Camera: no session"); return }
+        camera.start(id, stereoCanvas(), size)
+    }
+
+    /** The glasses show two eyes side by side: overlays on the physical display draw once per eye. */
+    private fun stereoCanvas() = (glasses.currentCanvas ?: _settings.value.canvas) == Canvas.Sbs3D
+
+    fun lockRequested() {
+        if (KeyAccessibilityService.needsRepair(context)) {
+            scope.launch { repairKeyService(); delay(1_500); lock.lock() }
+        } else {
+            lock.lock()
+        }
+    }
+
+    /**
+     * After a DisplayPort retrain (mode switch) HyperOS re-adds the glasses display *disabled*,
+     * waiting for a mirroring confirmation nobody is looking at; a disabled display is invisible to
+     * apps. The shell can enable it directly. Runs inside collectLatest, so a reappearing display
+     * cancels it. Skipped while the phone sleeps: a dark phone is why the display is off then.
+     */
+    private suspend fun reenableDisplay(displayId: Int) {
+        // What the display dump said before each command goes into [recovery]: whether this code
+        // still does anything is an open question. A cancellation is the display coming
+        // back; the blocking shell calls finish first, so the try that brought it back still counts.
+        var seen = DisplayRecovery.Presence.Unknown
+        var tries = 0
+        var cameBack = true
+        try {
+            repeat(4) { attempt ->
+                delay(2_500)
+                if (!powerManager.isInteractive) return@repeat
+                val service = shell.service ?: return@repeat
+                withContext(Dispatchers.IO) {
+                    val presence = runCatching { DisplayRecovery.presence(service.exec("dumpsys display"), displayId) }
+                        .getOrDefault(DisplayRecovery.Presence.Unknown)
+                    val out = runCatching { service.exec("cmd display enable-display $displayId") }.getOrElse { "$it" }
+                    tries = attempt + 1
+                    if (presence > seen) seen = presence
+                    log("Glasses display $displayId vanished with the glasses on USB (${presence.label}); enable-display (try ${attempt + 1}) -> ${out.ifBlank { "ok" }}")
+                }
+            }
+            cameBack = false
+        } finally {
+            if (tries > 0) log("Display recovery: ${recovery.record(displayId, seen, tries, cameBack)}")
+        }
+    }
+
+    /** How often [reenableDisplay] ran and what it found (diag `recovery`, device report). */
+    val recovery = DisplayRecovery(context.getSharedPreferences("display_recovery", Context.MODE_PRIVATE))
+
+    fun requestStart() {
+        val info = displays.display.value
+        if (info == null) {
+            _state.value = State.Error("Glasses display not connected")
+            return
+        }
+        scope.launch {
+            if (!takeGlasses(info)) return@launch
+            startSession(displays.display.value ?: info)
+        }
+    }
+
+    fun requestStop() {
+        holding = false
+        scope.launch { stopSession(userRequested = true) }
+    }
+
+    /**
+     * Settles with the other build ([SiblingBuild], [SiblingBuild.Rules.startByHand]) before a
+     * requested start; false when this one may not start. The release doesn't start while the debug
+     * build holds the glasses; the debug build asks the release to stop its session and waits for it.
+     * The hold is claimed before asking, so the other build sees it while the two settle.
+     */
+    private suspend fun takeGlasses(info: GlassesDisplayMonitor.Info): Boolean {
+        val had = holding
+        holding = true
+        val other = withContext(siblingIo) { sibling.state() }
+        when (SiblingBuild.Rules.startByHand(sibling.takesOver, other)) {
+            SiblingBuild.Start.Go -> return true
+            SiblingBuild.Start.Refuse -> {
+                holding = had
+                log("Not starting: the glasses are in use by ${sibling.name}; stop its session there first")
+                return false
+            }
+            SiblingBuild.Start.TakeOver -> Unit
+        }
+        val waiting = State.Starting(info.displayId, "waiting for ${sibling.name} to stop its session")
+        _state.value = waiting
+        log("Taking the glasses from ${sibling.name}")
+        val stopped = withContext(siblingIo) {
+            if (!sibling.requestYield()) return@withContext false
+            withTimeoutOrNull(SIBLING_STOP_MS) {
+                while (sibling.state()?.let { it.holding || it.busy } == true) delay(300)
+                true
+            } ?: false
+        }
+        if (_state.value == waiting) _state.value = State.Idle
+        // Stop pressed while waiting: it dropped the hold.
+        if (!holding) { log("Start cancelled"); return false }
+        if (!stopped) log("${sibling.name} didn't stop its session; starting anyway")
+        return true
+    }
+
+    /**
+     * Auto-start (glasses plugged in, Shizuku ready, a display back after a re-plug), by
+     * [SiblingBuild.Rules.autoStart]. The release claims the hold before asking and drops it if the
+     * debug build has the glasses, so the two can't both go ahead.
+     */
+    private suspend fun mayAutoStart(): Boolean {
+        if (!withContext(Dispatchers.IO) { sibling.installed() }) return true
+        if (sibling.takesOver) return holding.also { if (!it) logOnce("Not starting by itself: ${sibling.name} is installed; start this build by hand") }
+        val had = holding
+        holding = true
+        var ok = false
+        try {
+            val other = withContext(siblingIo) { sibling.state() }
+            ok = SiblingBuild.Rules.autoStart(installed = true, takesOver = false, holding = had, other = other)
+            if (!ok) logOnce("Not starting: the glasses are in use by ${sibling.name}")
+        } finally {
+            // Refused, or cancelled by the next display event: no session, no hold.
+            if (!ok) holding = had
+        }
+        return ok
+    }
+
+    /** The last line [logOnce] wrote: the same refusal comes on every display event. */
+    private var lastOnce: String? = null
+    private fun logOnce(line: String) { if (line != lastOnce) { lastOnce = line; log(line) } }
+
+    /**
+     * The other build holds the glasses ([SiblingBuild.onOtherHolds]). A USB link this build opened
+     * while it was allowed (the main screen reads glasses values) stays open until it idles out
+     * after 15 s, and until then the other build's link can't connect: close it now.
+     * When to do it is [SiblingBuild.Rules.closeLink]; whether, the link's own check decides on its
+     * worker ([GlassesController.closeIfRefusedAndWait]), so a link this build claimed meanwhile stays.
+     *
+     * Blocks until the link is closed (at most [LINK_CLOSE_MS]), on the thread that learned of the
+     * hold: a binder thread when the other build tells us. In the debug build's start by hand
+     * ([takeGlasses]) and the release's auto-start ([mayAutoStart]) the other build claims the hold,
+     * then asks us; the question runs after the telling ([siblingIo]), and it starts its session
+     * only after our answer, so its link finds ours closed.
+     */
+    private fun closeLinkForSibling() {
+        if (!SiblingBuild.Rules.closeLink(holding, idle = _state.value.let { it is State.Idle || it is State.Error })) return
+        if (viture.state.value.phase == GlassesController.Phase.Disconnected) return
+        val t0 = android.os.SystemClock.uptimeMillis()
+        val closed = viture.closeIfRefusedAndWait(LINK_CLOSE_MS)
+        val ms = android.os.SystemClock.uptimeMillis() - t0
+        when (closed) {
+            true -> log("${sibling.name} holds the glasses; closed this build's USB link in $ms ms")
+            null -> log("${sibling.name} holds the glasses; this build's USB link is still closing after $ms ms")
+            false -> Unit
+        }
+    }
+
+    /** Asks the other build whether it holds the glasses, for the Start button (no-op if not installed). */
+    fun refreshSibling() { scope.launch(Dispatchers.IO) { sibling.state() } }
+
+    /** The other build calls ([SiblingProvider], binder thread). */
+    internal fun onSiblingCall(method: String, extras: Bundle?): Bundle? = when (method) {
+        SiblingBuild.METHOD_STATE -> Bundle().apply {
+            putBoolean(SiblingBuild.KEY_HOLDING, holding)
+            putBoolean(SiblingBuild.KEY_BUSY, _state.value !is State.Idle)
+        }
+        SiblingBuild.METHOD_CHANGED -> {
+            sibling.received(extras?.getBoolean(SiblingBuild.KEY_HOLDING) == true)
+            null
+        }
+        SiblingBuild.METHOD_YIELD -> Bundle().apply {
+            // Only the release gives the glasses up.
+            val ok = !sibling.takesOver
+            // Here on the binder thread, not in the coroutine below: learning of the hold may close
+            // the link and wait for it ([closeLinkForSibling]), which the main thread mustn't.
+            if (ok) sibling.received(true)
+            if (ok) scope.launch {
+                holding = false
+                if (_state.value !is State.Idle) {
+                    log("${sibling.name} takes the glasses; stopping the session")
+                    stopSession(userRequested = true)
+                }
+                // Let go of the USB control link too, so the debug build can open it at once.
+                viture.disconnect()
+            }
+            putBoolean(SiblingBuild.KEY_OK, ok)
+        }
+        else -> null
+    }
+
+    /** Diag `sibling`. Blocking IPC: call off the main thread. */
+    fun siblingReport(): String {
+        if (!sibling.installed()) return "other build ${sibling.id}: not installed; this build holding=$holding"
+        // One shell check, inside state(): its answer and time are read back after.
+        val s = sibling.state()
+        val running = sibling.lastRunning
+        val answer = s?.let { "holding=${it.holding} busy=${it.busy}" } ?: if (running == false) "not asked" else "no answer"
+        return "other build ${sibling.name} (${sibling.id}): running=${running ?: "unknown"} (${sibling.lastCheckMs} ms) $answer; this build holding=$holding takesOver=${sibling.takesOver}"
+    }
+
+    /** Brings Glasses Home to the front on the glasses. */
+    fun goHome() {
+        val id = (_state.value as? State.Active)?.workDisplayId ?: displays.display.value?.displayId ?: return
+        launcher.launchHome(id, shell.service)
+    }
+
+    /**
+     * Running apps: an overlay on the glasses (always above freeform windows). Tapping the button
+     * again hides it. Xiaomi Recents remains an opt-in experiment.
+     */
+    fun showRecents() {
+        val id = (_state.value as? State.Active)?.workDisplayId ?: return
+        if (_settings.value.useXiaomiRecents && PhoneProfile.hasXiaomiRecents) {
+            scope.launch(Dispatchers.IO) { shell.service?.let { launcher.launchXiaomiRecents(it, id) } }
+            return
+        }
+        if (runningOverlay?.isShown == true) { hideRunningOverlay(); return }
+        val display = displayManager.getDisplay(id) ?: return
+        if (!android.provider.Settings.canDrawOverlays(context)) { launcher.launchHome(id, shell.service, showRunning = true); return }
+        scope.launch {
+            val service = shell.service ?: return@launch
+            val cards = withContext(Dispatchers.IO) {
+                val tasks = runCatching { TaskLister.runningOnDisplay(service, id, PhoneProfile.notRunningApps(context)) }.getOrDefault(emptyList())
+                RunningAppsOverlay.cards(context.packageManager, tasks)
+            }
+            val overlay = runningOverlay ?: RunningAppsOverlay(
+                context, display,
+                onOpen = { t -> hideRunningOverlay(); scope.launch(Dispatchers.IO) { shell.service?.let { launcher.launch(it, t.component, id) } } },
+                onClose = { t -> scope.launch(Dispatchers.IO) { shell.service?.exec("am force-stop ${t.packageName}"); log("Closed ${t.packageName}") }; scope.launch { delay(500); showRecentsRefresh() } },
+                onHome = { hideRunningOverlay(); goHome() },
+                onDismiss = { hideRunningOverlay() },
+            ).also { runningOverlay = it }
+            runCatching { overlay.show(cards) }.onFailure { log("Running overlay failed: $it") }
+            this@SessionManager.overlay?.bringToFront()
+        }
+    }
+
+    private fun showRecentsRefresh() {
+        if (runningOverlay?.isShown == true) { hideRunningOverlay(); showRecents() }
+    }
+
+    private fun hideRunningOverlay() {
+        runningOverlay?.hide()
+    }
+
+    /**
+     * Non-pointer input (gamepads, keyboards) goes to the focused display. Locking from the trackpad
+     * makes the phone the focused display, so move focus to the top task on the glasses.
+     */
+    fun focusGlassesDisplay() {
+        val id = (_state.value as? State.Active)?.workDisplayId ?: return
+        scope.launch(Dispatchers.IO) {
+            val service = shell.service ?: return@launch
+            val top = runCatching { TaskLister.runningOnDisplay(service, id, PhoneProfile.notRunningApps(context)) }
+                .getOrDefault(emptyList()).firstOrNull()
+            if (top == null) { log("focus glasses: only Glasses Home on display $id; nothing to focus"); return@launch }
+            // No `am task focus` on HyperOS 3: re-starting the top activity on its display resumes the
+            // existing task in place and makes the glasses the top-focused display.
+            val out = service.exec("am start -W --display $id -n ${top.component.flattenToShortString()}")
+            val focused = service.exec("dumpsys window displays | grep mTopFocusedDisplayId").trim()
+            log("focus glasses: ${top.packageName} -> ${out.lines().firstOrNull { it.startsWith("Status") || it.startsWith("Warning") || it.startsWith("Error") } ?: out.take(60)}; $focused")
+        }
+    }
+
+    private fun isGamepadKey(event: KeyEvent): Boolean {
+        val src = event.source
+        val gamepadSource = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (src and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
+        return gamepadSource || KeyEvent.isGamepadButton(event.keyCode) ||
+            event.keyCode in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER
+    }
+
+    // ---- global keys (accessibility service or trackpad activity) ----
+
+    private val keyDownAt = HashMap<Int, Long>()
+    private val keyHandled = HashSet<Int>()
+    private val keyHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val holdRunnables = HashMap<Int, Runnable>()
+
+    private fun onVolumeHold(code: Int) {
+        val ringing = calls.state.value.phase == CallMonitor.Phase.Ringing && _state.value is State.Active
+        val locked = lock.locked.value
+        log("volume hold: ${KeyEvent.keyCodeToString(code)} (ringing=$ringing locked=$locked)")
+        when {
+            ringing && code == KeyEvent.KEYCODE_VOLUME_UP -> calls.answer()
+            ringing && code == KeyEvent.KEYCODE_VOLUME_DOWN -> calls.hangUp()
+            locked && code == KeyEvent.KEYCODE_VOLUME_DOWN -> lock.unlock("long-press Volume Down")
+        }
+    }
+
+    /**
+     * Volume-key policy. Returns true when the event is consumed.
+     *  - ringing: hold Volume Up = answer, hold Volume Down = reject
+     *  - locked:  hold Volume Down = unlock; other volume presses swallowed
+     *  - otherwise: not ours
+     */
+    fun handleGlobalKey(event: KeyEvent): Boolean {
+        val ringing = calls.state.value.phase == CallMonitor.Phase.Ringing && _state.value is State.Active
+        val locked = lock.locked.value
+        if (!ringing && !locked) return false
+        val code = event.keyCode
+        // Gamepad buttons while locked: send them to the glasses display (the game), not the phone.
+        if (locked && isGamepadKey(event) && (event.flags and KeyEvent.FLAG_FROM_SYSTEM) != 0) {
+            val id = (_state.value as? State.Active)?.workDisplayId ?: return false
+            val s = shell.service ?: return false
+            scope.launch(Dispatchers.IO) { s.injectKeyAction(id, event.action, code, event.metaState, event.source, event.repeatCount) }
+            return true
+        }
+        if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return false
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount == 0 && code !in holdRunnables) {
+                    // Timer, not repeatCount: when the accessibility filter consumes the DOWN the
+                    // dispatcher never produces key repeats.
+                    val r = Runnable { holdRunnables.remove(code); onVolumeHold(code) }
+                    holdRunnables[code] = r
+                    keyHandler.postDelayed(r, HOLD_MS)
+                }
+            }
+            KeyEvent.ACTION_UP -> {
+                holdRunnables.remove(code)?.let { keyHandler.removeCallbacks(it) }
+            }
+        }
+        return true
+    }
+
+    private fun showCallCard() {
+        val id = (_state.value as? State.Active)?.workDisplayId ?: return
+        if (callOverlay != null || !android.provider.Settings.canDrawOverlays(context)) return
+        val display = displayManager.getDisplay(id) ?: return
+        callOverlay = runCatching {
+            CallOverlay(context, display).also { it.show("Incoming call", onAnswer = { calls.answer() }, onReject = { calls.hangUp() }) }
+        }.onFailure { log("Call card failed: $it") }.getOrNull()
+        overlay?.bringToFront()
+    }
+
+    private fun hideCallCard() {
+        callOverlay?.hide()
+        callOverlay = null
+    }
+
+    fun openTrackpad() {
+        // Pin to the phone display: a plain NEW_TASK launch follows the focused display (the glasses).
+        val options = android.app.ActivityOptions.makeBasic().setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY)
+        context.startActivity(
+            Intent(context, TrackpadActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            options.toBundle(),
+        )
+    }
+
+    /** Called by GlassesHomeActivity.onDestroy: without a task on the glasses HyperOS mirrors the phone. */
+    fun onHomeDestroyed(displayId: Int) {
+        val s = _state.value
+        if (s is State.Active && s.workDisplayId == displayId) {
+            scope.launch {
+                delay(400)
+                val stillThere = displayId == desktop.displayId || displays.display.value?.displayId == displayId
+                if (_state.value is State.Active && stillThere) {
+                    log("Glasses Home was closed; relaunching")
+                    launcher.launchHome(displayId, shell.service)
+                }
+            }
+        }
+    }
+
+    /**
+     * One start or stop at a time. They are asked for from several places (the display collector,
+     * a mode change, the canvas check, the UI); interleaved, a stop that ran inside a start left
+     * the session Active on a display that was gone.
+     */
+    private val sessionMutex = Mutex()
+
+    private suspend fun startSession(info: GlassesDisplayMonitor.Info) = sessionMutex.withLock { startSessionLocked(info) }
+
+    private suspend fun startSessionLocked(info: GlassesDisplayMonitor.Info) {
+        if (_state.value is State.Active || _state.value is State.Starting) return
+        // Every start goes through here, a mode change's restart too: without the hold, this build
+        // may only start when the other one doesn't hold the glasses ([SiblingBuild]).
+        if (!holding) {
+            if (!SiblingBuild.Rules.startWithoutHold(withContext(siblingIo) { sibling.state() })) {
+                logOnce("Not starting: the glasses are in use by ${sibling.name}")
+                return
+            }
+            holding = true
+        }
+        _state.value = State.Starting(info.displayId, "waiting for Shizuku")
+        val service = try {
+            shell.refresh()
+            shell.await(10_000)
+        } catch (t: Throwable) {
+            _state.value = State.Error("Shizuku service not available (${shell.state.value::class.simpleName})")
+            log("Session start aborted: shell not ready")
+            return
+        }
+        try {
+            _state.value = State.Starting(info.displayId, "configuring display")
+            withContext(Dispatchers.IO) {
+                displayConfig.apply(service, info.displayId, info.uniqueId, _settings.value.display)
+            }
+            if (_settings.value.applyGlassesMode) {
+                _state.value = State.Starting(info.displayId, "configuring glasses")
+                glasses.autoConnect = true
+                connectGlassesWithRetry()
+            }
+            var work = info.displayId
+            val overlayOnly = !glassesHostApps()
+            val look = lookFor(info)
+            sessionLook = look
+            if (look != null) {
+                val what = lookName(look)
+                _state.value = State.Starting(info.displayId, "starting the $what")
+                desktop.start(info.displayId, look, useOverlay = overlayOnly, plainSize = android.util.Size(info.width, info.height))?.let { work = it }
+                    ?: log("$what unavailable; starting a normal session")
+            }
+            _state.value = State.Starting(info.displayId, "launching Glasses Home")
+            launcher.launchHome(work, service)
+            context.startForegroundService(Intent(context, SessionService::class.java))
+            State.Active(info.displayId, work, plainWork = look == Desktop3D.Look.Plain && work != info.displayId).let { setupPointer(pointerTarget(it)); _state.value = it }
+            sessionSize = info.width to info.height
+            sessionPlug = info.plug
+            log("Session active on display ${info.displayId}" + if (work != info.displayId) " (${look?.let(::lookName)} on display $work)" else "")
+            // A canvas switch for SBS video can restart the session under the player; Home was just
+            // launched on top of it, so put the player back in front.
+            val plain = look == Desktop3D.Look.Plain && work != info.displayId
+            if ((work == info.displayId || plain) && dev.nargarnd.xrbuddy.media.SbsPlayerActivity.current != null) {
+                bringPlayerToFront?.invoke(work)
+            }
+            _settings.value.launchOnConnect?.let { flat ->
+                android.content.ComponentName.unflattenFromString(flat)?.let { c ->
+                    scope.launch(Dispatchers.IO) { delay(800); launcher.launch(service, c, work) }
+                }
+            }
+            // After a 3D desktop switch, bring the apps that were open back onto the new work display
+            // (oldest first, so the one in front stays in front). Only once the session runs in the
+            // mode that was asked for: a session that starts mid-switch is about to be torn down.
+            val inTargetMode = (look is Desktop3D.Look.Stereo || look is Desktop3D.Look.Hud) == (_settings.value.desktop3d || _settings.value.hud)
+            val reopen = when {
+                // The switch they were remembered for never restarted the session: old news by now.
+                !switching -> emptyList<android.content.ComponentName>().also { carryOver = emptyList() }
+                !inTargetMode -> emptyList()
+                else -> carryOver.also { carryOver = emptyList(); switchingUntil = 0L }
+            }
+            if (reopen.isNotEmpty()) {
+                scope.launch {
+                    delay(1_200)
+                    if ((_state.value as? State.Active)?.workDisplayId != work) {
+                        // This session is already gone (another re-plug): the next one reopens them.
+                        if (carryOver.isEmpty()) { carryOver = reopen; switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS }
+                        return@launch
+                    }
+                    withContext(Dispatchers.IO) { reopen.asReversed().forEach { c -> runCatching { launcher.launch(service, c, work) } } }
+                    log("Desktop switch: reopened ${reopen.size} app(s) on display $work")
+                }
+            }
+            if (_settings.value.openTrackpadOnStart) runCatching { openTrackpad() }
+        } catch (t: Throwable) {
+            log("Session start failed: $t")
+            desktop.stop()
+            _state.value = State.Error(t.message ?: t.toString())
+            withContext(Dispatchers.IO) { runCatching { displayConfig.restore(service) } }
+        }
+    }
+
+    /**
+     * The DP display often appears before the USB HID interface finishes enumerating, so a single
+     * connect attempt can miss the glasses. Retry for a while, then apply the standard mode.
+     */
+    private var glassesJob: kotlinx.coroutines.Job? = null
+    private fun connectGlassesWithRetry() {
+        glassesJob?.cancel()
+        glassesJob = scope.launch {
+            repeat(15) { attempt ->
+                if (_state.value !is State.Active && _state.value !is State.Starting) return@launch
+                val phase = glasses.state.value.phase
+                if (phase == GlassesController.Phase.Connected) {
+                    glasses.applyStandardMode()
+                    return@launch
+                }
+                if (glasses.findGlasses() != null && attempt > 0 && phase == GlassesController.Phase.Disconnected) {
+                    // Device present: queue the standard mode; the controller connects on demand.
+                    glasses.applyStandardMode()
+                    return@launch
+                }
+                if (phase == GlassesController.Phase.Disconnected || phase == GlassesController.Phase.Error) {
+                    if (attempt > 0) log("Glasses connect retry ${attempt}")
+                    glasses.connect()
+                }
+                delay(1_500)
+            }
+            log("Glasses SDK still not connected after retries; use Connect in the Glasses panel")
+        }
+    }
+
+    /** Manual connect from the UI: same retry logic. */
+    fun connectGlasses() = connectGlassesWithRetry()
+
+    /** Display the SBS player is showing on, or null. Set by SbsPlayerActivity. */
+    private var playerDisplayId: Int? = null
+    private var pointerDisplayId = -1
+
+    /**
+     * The SBS player opened ([displayId]) or closed (null). With the 3D desktop or HUD on, the player
+     * sits on the physical display above the renderer while the pointer lives on the virtual one, so
+     * taps would miss it: move the pointer to the player while it is open, and back afterwards.
+     */
+    fun onPlayerShown(displayId: Int?) {
+        playerDisplayId = displayId
+        val s = _state.value as? State.Active ?: return
+        val target = pointerTarget(s)
+        if (target != pointerDisplayId) setupPointer(target)
+    }
+
+    private fun pointerTarget(s: State.Active) = playerDisplayId?.takeIf { it == s.displayId } ?: s.workDisplayId
+
+    /** Pointer and cursor on [displayId]: the glasses, or the 3D desktop's virtual display. */
+    private fun setupPointer(displayId: Int) {
+        teardownPointer()
+        pointerDisplayId = displayId
+        val display = displayManager.getDisplay(displayId) ?: return
+        val (w, h) = CursorOverlay.logicalSize(context, display)
+        overlay = if (android.provider.Settings.canDrawOverlays(context) && _settings.value.drawCursor) {
+            runCatching { CursorOverlay(context, display).also { it.show() } }
+                .onFailure { log("Cursor overlay failed: $it") }.getOrNull()
+        } else {
+            log("No 'display over other apps' permission: cursor will not be drawn on the glasses")
+            null
+        }
+        pointer = PointerController({ shell.service }, displayId, w, h, overlay, log)
+        if (playerDisplayId == displayId && displayId != (_state.value as? State.Active)?.workDisplayId) log("Pointer follows the SBS player")
+        log("Pointer ready on display $displayId (${w}x${h})")
+    }
+
+    private fun teardownPointer() {
+        pointerDisplayId = -1
+        pointer?.release()
+        pointer = null
+        overlay?.hide()
+        overlay = null
+    }
+
+    /**
+     * Always runs to the end (NonCancellable): cancelled half-way it would leave the state at
+     * Restoring, which nothing recovers from. On HyperOS a canvas re-plug brings the display back
+     * with the same id while the stop is still restoring the display configuration.
+     */
+    private suspend fun stopSession(userRequested: Boolean = false) = withContext(NonCancellable) {
+        sessionMutex.withLock { stopSessionLocked(userRequested) }
+    }
+
+    private suspend fun stopSessionLocked(userRequested: Boolean) {
+        if (_state.value is State.Idle || _state.value is State.Restoring) return
+        _state.value = State.Restoring
+        sessionSize = null
+        glasses.autoConnect = false
+        glassesJob?.cancel()
+        lock.unlock("session stopping")
+        hideCallCard()
+        hideRunningOverlay()
+        runningOverlay = null
+        camera.stop()
+        teardownPointer()
+        // Close the home before it migrates to the phone display.
+        dev.nargarnd.xrbuddy.home.GlassesHomeActivity.current?.let { runCatching { it.finishAndRemoveTask() } }
+        desktop.stop()
+        val service = shell.service
+        if (service != null) {
+            withContext(Dispatchers.IO) { runCatching { displayConfig.restore(service) }.onFailure { log("restore failed: $it") } }
+        } else {
+            log("Shell not available; display configuration will be restored on next start")
+        }
+        _state.value = State.Idle
+        if (userRequested || !glasses.usbPresent.value) {
+            context.stopService(Intent(context, SessionService::class.java))
+            log("Session stopped")
+        } else {
+            // Keep the process foreground; the display is expected back (see the collector in start()).
+            runCatching { context.startForegroundService(Intent(context, SessionService::class.java)) }
+                .onFailure { log("standby service failed: $it") }
+            log("Session stopped; glasses still on USB, waiting for the display")
+        }
+    }
+
+    val hasPendingRestore: Boolean get() = displayConfig.journal != null
+
+    companion object {
+        const val HOLD_MS = 700L
+        /** Longest the debug build waits for the release to stop its session ([takeGlasses]). */
+        const val SIBLING_STOP_MS = 30_000L
+        /** Longest a build waits for its USB link to close when the other build takes the glasses ([closeLinkForSibling]). */
+        const val LINK_CLOSE_MS = 3_000L
+        /** Glasses gone (no display, not on USB) this long: unplugged, the hold goes. */
+        const val UNPLUG_MS = 5_000L
+        /** Longest a desktop switch (canvas re-plug plus session restart) is expected to take. */
+        const val SWITCH_GRACE_MS = 45_000L
+        /**
+         * After the glasses report a new canvas, how long a display event gets to restart the session
+         * before it is restarted without one. The resize follows the command by ~1.4 s (POCO F8 Ultra,
+         * Android 17); a removal is confirmed 1.2 s after it happens.
+         */
+        const val CANVAS_SETTLE_MS = 4_000L
+        /** How long a restart waits for a session that is starting or stopping, and for a display that is re-plugging. */
+        const val RESTART_WAIT_MS = 20_000L
+
+        /** HUD colours offered in the UI, ARGB; mint first (the default, as in the agreed mock-up). */
+        const val HUD_MINT = 0xFF5CF2B0.toInt()
+        val HUD_COLORS = listOf(
+            "Mint" to HUD_MINT,
+            "Cyan" to 0xFF4FD8FF.toInt(),
+            "Amber" to 0xFFFFC14D.toInt(),
+            "Magenta" to 0xFFFF5CE1.toInt(),
+            "White" to 0xFFF2F5F7.toInt(),
+        )
+    }
+
+    private fun loadSettings() = Settings(
+        autoStart = prefs.getBoolean("autoStart", true),
+        applyGlassesMode = prefs.getBoolean("applyGlassesMode", true),
+        openTrackpadOnStart = prefs.getBoolean("openTrackpadOnStart", true),
+        pointerSpeed = prefs.getFloat("pointerSpeed", 1f),
+        scrollSpeed = prefs.getFloat("scrollSpeed", 1f),
+        dimTrackpad = prefs.getBoolean("dimTrackpad", true),
+        useXiaomiRecents = prefs.getBoolean("useXiaomiRecents", false),
+        launchOnConnect = prefs.getString("launchOnConnect", null),
+        linkPolicy = prefs.getString("linkPolicy", null)?.let { n -> LinkPolicy.entries.firstOrNull { it.name == n } }
+            // Migration from the old boolean: "keep open" meant Always; otherwise the new default.
+            ?: if (prefs.getBoolean("holdGlassesLink", false)) LinkPolicy.Always else LinkPolicy.DuringSession,
+        sdkLogLevel = prefs.getInt("sdkLogLevel", Viture.LOG_ERROR),
+        canvas = prefs.getString("canvas", null)?.let { n -> Canvas.entries.firstOrNull { it.name == n } }
+            ?: if (prefs.getBoolean("wideCanvas", false)) Canvas.UltraWide else Canvas.Standard,
+        refresh120 = prefs.getBoolean("refresh120", true),
+        drawCursor = prefs.getBoolean("drawCursor", true),
+        displayAudio = prefs.getBoolean("displayAudio", true),
+        desktop3d = prefs.getBoolean("desktop3d", false),
+        desktopGame = prefs.getBoolean("desktopGame", false),
+        desktopStrength = prefs.getString("desktopStrength", null)?.let { n -> SbsSession.Strength.entries.firstOrNull { it.name == n } }
+            ?: SbsSession.Strength.Weak,
+        desktopRevertCanvas = prefs.getString("desktopRevertCanvas", null)?.let { n -> Canvas.entries.firstOrNull { it.name == n } }
+            ?: Canvas.Standard,
+        hud = prefs.getBoolean("hud", false),
+        hudColor = prefs.getInt("hudColor", HUD_MINT),
+        hudFill = prefs.getFloat("hudFill", 0.06f),
+        hudGlow = prefs.getFloat("hudGlow", 0.40f),
+        hudStroke = prefs.getFloat("hudStroke", 0.25f),
+        display = DisplayConfig.Prefs(
+            density = prefs.getInt("density", 240),
+            ignoreOrientation = prefs.getBoolean("ignoreOrientation", true),
+            // Multi-window on the glasses is parked: HyperOS scales freeform tasks down and the
+            // desktop-mode setting breaks the trackpad. Both stay off regardless of old prefs.
+            forceDesktopMode = false,
+            freeform = false,
+        ),
+    )
+
+    private fun saveSettings(s: Settings) {
+        prefs.edit()
+            .putBoolean("autoStart", s.autoStart)
+            .putBoolean("applyGlassesMode", s.applyGlassesMode)
+            .putBoolean("openTrackpadOnStart", s.openTrackpadOnStart)
+            .putFloat("pointerSpeed", s.pointerSpeed)
+            .putFloat("scrollSpeed", s.scrollSpeed)
+            .putBoolean("dimTrackpad", s.dimTrackpad)
+            .putBoolean("useXiaomiRecents", s.useXiaomiRecents)
+            .putString("launchOnConnect", s.launchOnConnect)
+            .putString("linkPolicy", s.linkPolicy.name)
+            .remove("holdGlassesLink")
+            .putInt("sdkLogLevel", s.sdkLogLevel)
+            .putString("canvas", s.canvas.name)
+            .remove("wideCanvas")
+            .putBoolean("refresh120", s.refresh120)
+            .putBoolean("drawCursor", s.drawCursor)
+            .putBoolean("displayAudio", s.displayAudio)
+            .putBoolean("desktop3d", s.desktop3d)
+            .putBoolean("desktopGame", s.desktopGame)
+            .putString("desktopStrength", s.desktopStrength.name)
+            .putString("desktopRevertCanvas", s.desktopRevertCanvas.name)
+            .putBoolean("hud", s.hud)
+            .putInt("hudColor", s.hudColor)
+            .putFloat("hudFill", s.hudFill)
+            .putFloat("hudGlow", s.hudGlow)
+            .putFloat("hudStroke", s.hudStroke)
+            .putInt("density", s.display.density)
+            .putBoolean("ignoreOrientation", s.display.ignoreOrientation)
+            // freeform / forceDesktopMode are parked and forced off in loadSettings; not persisted.
+            .remove("freeform")
+            .remove("forceDesktopMode")
+            .apply()
+    }
+
+    private fun loadProbedModes(): Map<Int, Boolean> =
+        prefs.getString("probedModes", "").orEmpty().split(',').filter { it.contains(':') }.associate { e ->
+            val (code, ok) = e.split(':')
+            code.toInt(16) to (ok == "1")
+        }
+
+    private fun saveProbedModes(m: Map<Int, Boolean>) {
+        prefs.edit().putString("probedModes", m.entries.joinToString(",") { "${it.key.toString(16)}:${if (it.value) 1 else 0}" }).apply()
+    }
+}

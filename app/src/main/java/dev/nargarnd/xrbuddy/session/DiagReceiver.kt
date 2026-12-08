@@ -1,0 +1,284 @@
+package dev.nargarnd.xrbuddy.session
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import dev.nargarnd.xrbuddy.BuildConfig
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.glasses.Canvas
+import dev.nargarnd.xrbuddy.glasses.Viture
+import dev.nargarnd.xrbuddy.media.SbsSession
+import dev.nargarnd.xrbuddy.ui.applyPreset
+
+/**
+ * Debug-build hook so the verification session can be driven from a PC over adb, with results in
+ * `adb logcat -s XrBuddy`. Ignored in release builds.
+ *
+ *   adb shell am broadcast -n dev.nargarnd.xrbuddy.debug/dev.nargarnd.xrbuddy.session.DiagReceiver -a dev.nargarnd.xrbuddy.DIAG --es check info
+ *
+ * The debug build's id has a `.debug` suffix and its classes don't, so the class name is written out.
+ *
+ * Checks: info | imu_pose | imu_raw | imu_bypass | duty:<0..100> | mode:<hex code> | keep |
+ *         standard | usb | sdklog:<0..3> | link:<ondemand|session|always> | connect | wear | hz120:<0|1> |
+ *         display | state | start | stop | gc | recovery[:reset] |
+ *         sbs:<play | file:<path> | preview:<path> | pause | seek:<ms> | stop | format:<name> | zoom:<x> |
+ *              strength:<weak|medium|strong> | depthview:<0|1> | depthinvert:<0|1> | gpuprep:<0|1> |
+ *              depthredraw:<0|1> | depthoverlap:<0|1>> |
+ *         desktop3d:<on|off|weak|medium|strong> |
+ *         hud:<on|off|color:<name|#RRGGBB>|fill:<x>|glow:<x>|stroke:<x>|debug:<0|1>> |
+ *         vd:<create:<flags> | shell:<flags> | shot | close> |
+ *         camera:<on | small | full | next | off | dump | uvc | sdk | auto> |
+ *         depthmodels[:reset] | sibling | audio |
+ *         npu[:<on | off | download | install:<path> | recompile | remove>] | power[:<seconds>]
+ */
+class DiagReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (!BuildConfig.DEBUG || intent.action != ACTION) return
+        val app = XrBuddyApp.from(context)
+        val raw = intent.getStringExtra("check").orEmpty()
+        val check = raw.lowercase()
+        val (name, arg) = check.split(':', limit = 2).let { it[0] to it.getOrNull(1) }
+        val rawArg = raw.split(':', limit = 2).getOrNull(1) // case kept, for file paths
+        app.log.log("diag: $check")
+        when (name) {
+            "info" -> app.viture?.logInfo()
+            "imu_pose" -> app.viture?.imuTest(Viture.IMU_MODE_POSE, arg?.toIntOrNull() ?: Viture.IMU_60HZ)
+            "imu_raw" -> app.viture?.imuTest(Viture.IMU_MODE_RAW, arg?.toIntOrNull() ?: Viture.IMU_60HZ)
+            "imu_bypass" -> app.viture?.imuTestInBypass()
+            "duty" -> arg?.toIntOrNull()?.let { app.viture?.setDutyCycle(it) } ?: app.log.log("diag: duty needs a value")
+            "mode" -> arg?.toIntOrNull(16)?.let { app.viture?.tryDisplayMode(it) } ?: app.log.log("diag: mode needs a hex code, e.g. mode:36")
+            "keep" -> app.viture?.keepProbedMode()
+            "standard" -> app.glasses.applyStandardMode()
+            "usb" -> if (arg == null) app.log.log(UsbInventory.describe(context)) else arg.split(':').let { a ->
+                app.log.log(UsbInventory.endpoints(context, a[0].toInt(16), a.getOrNull(1)?.toInt(16) ?: 0))
+            }
+            "report" -> app.log.log(DeviceReport.build(app))
+            "sdklog" -> arg?.toIntOrNull()?.let { lvl -> app.session.updateSettings { it.copy(sdkLogLevel = lvl) } }
+            "link" -> when (arg) {
+                "ondemand" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.OnDemand) }
+                "session" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.DuringSession) }
+                "always" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.Always) }
+                else -> app.log.log("diag: link needs ondemand|session|always")
+            }
+            "connect" -> app.session.connectGlasses()
+            "hz120" -> app.session.setRefresh120(arg != "0")
+            "dof" -> arg?.toIntOrNull()?.let { app.glasses.setDof(it) } ?: app.log.log("diag: dof needs 0|1|2")
+            "brightness" -> arg?.toIntOrNull()?.let { app.glasses.setBrightness(it) }
+            "size" -> arg?.toIntOrNull()?.let { app.glasses.setDisplaySize(it) }
+            "distance" -> arg?.toIntOrNull()?.let { app.glasses.setDisplayDistance(it) }
+            "film" -> arg?.toIntOrNull()?.let { app.glasses.setFilmSteps(it) }
+            "side" -> app.glasses.setSideMode(arg == "1")
+            "preset" -> app.presets.presets.value.firstOrNull { it.name.equals(arg, true) }?.let { app.glasses.applyPreset(it) }
+                ?: app.log.log("diag: unknown preset '$arg'")
+            "sbs" -> {
+                val (op, value) = rawArg.orEmpty().split(':', limit = 2).let { it[0].lowercase() to it.getOrNull(1) }
+                when (op) {
+                    "play" -> app.sbs.start()
+                    "file" -> value?.let { app.sbs.start(android.net.Uri.fromFile(java.io.File(it))) }
+                    // Like picking a file in the change-video sheet: replaces the film that plays.
+                    "switch" -> value?.let { app.sbs.choose(android.net.Uri.fromFile(java.io.File(it))) }
+                    "pause" -> app.sbs.togglePause()
+                    "seek" -> app.sbs.seekBy(value?.toLongOrNull() ?: 10_000)
+                    "stop" -> app.sbs.stop()
+                    "format" -> SbsSession.Format.entries.firstOrNull { it.name.equals(value, true) }?.let { app.sbs.setFormat(it) }
+                    "zoom" -> value?.toFloatOrNull()?.let { app.sbs.setZoom(it) }
+                    "strength" -> SbsSession.Strength.entries.firstOrNull { it.name.equals(value, true) }?.let { app.sbs.setStrength(it) }
+                    // Flips near/far in case a model outputs depth rather than inverse depth.
+                    "depthview" -> app.sbs.showDepth = value == "1"
+                    // Takes effect on the next redraw (toggle depthview while paused).
+                    "guide" -> dev.nargarnd.xrbuddy.media.StereoDebug.guide = value != "0"
+                    "depthinterval" -> value?.toLongOrNull()?.let { dev.nargarnd.xrbuddy.media.StereoDebug.depthIntervalMs = it.coerceIn(0, 1000) }
+                    "pinview" -> dev.nargarnd.xrbuddy.media.StereoDebug.pinView = value?.toIntOrNull() ?: 0
+                    "pin" -> dev.nargarnd.xrbuddy.media.StereoDebug.forcePin = value == "1"
+                    "warp" -> dev.nargarnd.xrbuddy.media.StereoDebug.warp = when (value) { "1" -> true; "0" -> false; else -> null }
+                    // Prepare the depth model's input on the GPU (1, where it can) or the CPU (0).
+                    "gpuprep" -> dev.nargarnd.xrbuddy.media.StereoDebug.gpuPrep = value != "0"
+                    // Redraw the whole frame for every new depth map (1, as before) or only upload it (0).
+                    "depthredraw" -> dev.nargarnd.xrbuddy.media.StereoDebug.depthRedraw = value == "1"
+                    // Normalise each depth map on a second thread while the model runs on (1) or not (0).
+                    "depthoverlap" -> dev.nargarnd.xrbuddy.media.depth.DepthDebug.overlap = value != "0"
+                    "tapstep" -> value?.toFloatOrNull()?.let { dev.nargarnd.xrbuddy.media.StereoDebug.tapStep = it.coerceIn(0.5f, 8f) }
+                    "profile" -> dev.nargarnd.xrbuddy.media.depth.DepthEngine.profileOverride =
+                        dev.nargarnd.xrbuddy.media.depth.DepthEngine.Profile.entries.firstOrNull { it.name.equals(value, true) }
+                    "depthinvert" -> app.sbs.depth.value?.let { it.invert = value == "1"; app.log.log("diag: depth invert = ${it.invert}") }
+                    // Plays on the first non-phone display (the glasses, or a simulated overlay display) without a canvas switch.
+                    "preview" -> {
+                        // The session's apps display (the work display on Android 17), else the first external display.
+                        val active = app.session.state.value as? SessionManager.State.Active
+                        val id = active?.let { app.session.appsDisplayId(it) }
+                            ?: context.getSystemService(android.hardware.display.DisplayManager::class.java).displays
+                                .firstOrNull { it.displayId != android.view.Display.DEFAULT_DISPLAY }?.displayId
+                        if (value == null || id == null) app.log.log("diag: sbs:preview needs a path and a second display")
+                        else app.sbs.preview(android.net.Uri.fromFile(java.io.File(value)), id)
+                    }
+                    else -> app.log.log("diag: sbs needs play|file:<path>|preview:<path>|pause|seek:<ms>|stop|format:<auto|full|half|topbottom|mono|immersive>|zoom:<1.0-2.0>|strength:<weak|medium|strong>|depthinvert:<0|1>")
+                }
+            }
+            "desktop3d" -> when (arg) {
+                "1", "on" -> app.session.setDesktop3D(true)
+                "0", "off" -> app.session.setDesktop3D(false)
+                else -> SbsSession.Strength.entries.firstOrNull { it.name.equals(arg, true) }?.let { app.session.setDesktopStrength(it) }
+                    ?: app.log.log("diag: desktop3d needs on|off|weak|medium|strong")
+            }
+            "hud" -> when {
+                arg == "1" || arg == "on" -> app.session.setHud(true)
+                arg == "0" || arg == "off" -> app.session.setHud(false)
+                // hud:color:<name> or hud:color:#RRGGBB (case kept from the raw argument)
+                arg?.startsWith("color:") == true -> {
+                    val v = rawArg!!.substringAfter(':')
+                    val argb = SessionManager.HUD_COLORS.firstOrNull { it.first.equals(v, true) }?.second
+                        ?: runCatching { android.graphics.Color.parseColor(v) }.getOrNull()
+                    argb?.let { app.session.setHudStyle(color = it) } ?: app.log.log("diag: unknown HUD colour '$v'")
+                }
+                arg?.startsWith("fill:") == true -> arg.substringAfter(':').toFloatOrNull()?.let { app.session.setHudStyle(fill = it) }
+                arg?.startsWith("glow:") == true -> arg.substringAfter(':').toFloatOrNull()?.let { app.session.setHudStyle(glow = it) }
+                arg?.startsWith("stroke:") == true -> arg.substringAfter(':').toFloatOrNull()?.let { app.session.setHudStyle(stroke = it) }
+                arg?.startsWith("debug:") == true -> app.session.hudDebugPolarity = arg.substringAfter(':') == "1"
+                else -> app.log.log("diag: hud needs on|off|color:<mint|cyan|amber|magenta|white|#RRGGBB>|fill:<0-0.3>|glow:<0-1>|stroke:<0-1>")
+            }
+            "vd" -> {
+                val (op, value) = arg.orEmpty().split(':', limit = 2).let { it[0] to it.getOrNull(1) }
+                when (op) {
+                    "create" -> VirtualDisplayProbe.create(context, value?.toIntOrNull() ?: 9, app.log::log)
+                    "shell" -> VirtualDisplayProbe.createViaShell(app.shell.service, value?.toIntOrNull() ?: 7499, app.log::log)
+                    "shot" -> VirtualDisplayProbe.shot(context, app.log::log)
+                    "close" -> VirtualDisplayProbe.close(app.log::log, app.shell.service)
+                    else -> app.log.log("diag: vd needs create:<flags>|shell:<flags>|shot|close")
+                }
+            }
+            "canvas" -> when (arg) {
+                "standard" -> app.glasses.setCanvas(Canvas.Standard)
+                "wide" -> app.glasses.setCanvas(Canvas.UltraWide)
+                "sbs" -> app.glasses.setCanvas(Canvas.Sbs3D)
+                else -> app.log.log("diag: canvas needs standard|wide|sbs")
+            }
+            "show" -> SessionManager.DisplayMode.entries.firstOrNull { it.name.equals(arg, true) }?.let { app.session.setDisplayMode(it) }
+                ?: app.log.log("diag: show needs standard|wide|desktop3d|game3d|hud")
+            "camera" -> when (arg) {
+                // on = the small window, unless the camera is already showing; small / full pick the view.
+                "1", "on" -> if (!app.session.camera.on.value) app.session.showCamera(PeekLayout.Size.Small)
+                "small" -> app.session.showCamera(PeekLayout.Size.Small)
+                "full" -> app.session.showCamera(PeekLayout.Size.Full)
+                // What the camera tile on the phone does: off, small window, full view, off.
+                "next" -> app.session.stepCamera()
+                "0", "off" -> app.session.camera.stop()
+                "dump" -> app.session.camera.dumpLeft = 40
+                // Which capture the next camera start uses: XR Buddy's own UVC code (uvc, and auto) or
+                // the VITURE SDK's (sdk; only in builds that have it).
+                "uvc", "sdk", "auto" -> { app.session.camera.source = arg; app.log.log("camera source: $arg") }
+                else -> app.log.log("diag: camera needs on|small|full|next|off|dump|uvc|sdk|auto")
+            }
+            // A trackpad tap: a click wherever the pointer currently is.
+            "tap" -> app.session.pointer?.click() ?: app.log.log("diag: no pointer")
+            "display" -> { app.log.log(app.displays.describe()); app.displays.refresh() }
+            // The enable-display recovery: how often it ran and whether the display was listed disabled.
+            "recovery" -> {
+                if (arg == "reset") app.session.recovery.reset()
+                app.log.log(app.session.recovery.summary())
+            }
+            // Which glasses layer is used: "generic" treats VITURE glasses as display-only (to try the
+            // generic path on them), "auto" goes back. "displays:accept|forget" answer for an unknown display.
+            // Guided setup: "reset" makes it first-run again, "show" opens it, "sim:noshizuku|off"
+            // pretends Shizuku is not installed (to walk the install step), "state" logs every check.
+            // Android 17 work display: "on" always runs apps on a virtual display shown by an overlay,
+            // "off" never, "auto" decides from the platform. Takes effect when the session next starts
+            // (a canvas change restarts it).
+            "workdisplay" -> {
+                app.session.forceWorkDisplay = when (arg) { "on" -> true; "off" -> false; else -> null }
+                app.log.log("work display: ${arg ?: "auto"} (glasses host apps now: ${app.session.glassesHostApps()})")
+            }
+            "setup" -> when (arg) {
+                "reset" -> dev.nargarnd.xrbuddy.setup.SetupModel.setWizardDone(app, false)
+                "show" -> dev.nargarnd.xrbuddy.setup.SetupModel.showRequests.value++
+                "sim:noshizuku" -> dev.nargarnd.xrbuddy.setup.SetupModel.simulateNoShizuku = true
+                "sim:off" -> dev.nargarnd.xrbuddy.setup.SetupModel.simulateNoShizuku = false
+                "state" -> with(dev.nargarnd.xrbuddy.setup.SetupModel) {
+                    app.log.log(
+                        "setup: done=${wizardDone(app)} shizuku installed=${shizukuInstalled(app)} shell=${app.shell.state.value::class.simpleName} " +
+                            "devOptions=${developerOptionsOn(app)} wirelessDebugging=${wirelessDebuggingOn(app)} " +
+                            items.joinToString(" ") { "${it.name}=${isOk(app, it)}" },
+                    )
+                }
+                else -> app.log.log("diag: setup needs reset|show|state|sim:noshizuku|sim:off")
+            }
+            // Models rebuilt from a delta (the game model): "reset" deletes them, so the
+            // next 3D Game start rebuilds; otherwise lists them.
+            "depthmodels" -> {
+                val dir = dev.nargarnd.xrbuddy.media.depth.DepthEngine.rebuiltDir(context)
+                if (arg == "reset") dir.listFiles()?.forEach { it.delete() }
+                app.log.log("depth models in ${dir.path}: " + (dir.listFiles()?.joinToString { "${it.name} (${it.length()} bytes)" }?.ifEmpty { null } ?: "none"))
+            }
+            // The Snapdragon NPU with Qualcomm's runtime supplied by the user. install:<path>
+            // takes a file the app can read (e.g. /sdcard/Android/data/<package>/files/qnn-runtime-*.aar).
+            "npu" -> {
+                when {
+                    arg == "on" -> app.npu.setEnabled(true)
+                    arg == "off" -> app.npu.setEnabled(false)
+                    arg == "download" -> app.npu.download()
+                    arg == "recompile" -> app.npu.forgetCompiled()
+                    arg == "remove" -> app.npu.remove()
+                    arg?.startsWith("install:") == true -> app.npu.install(java.io.File(arg.removePrefix("install:")))
+                }
+                app.log.log(app.npu.report())
+            }
+            // Mean battery current over N seconds (default 8), sampled every 200 ms. adb can't read the
+            // GPU clock or the power supply on the reference phone; an app can read this, and with the
+            // glasses on the USB-C port the phone isn't charging, so it compares whole-phone power
+            // between two builds or settings.
+            "power" -> {
+                val secs = (arg?.toIntOrNull() ?: 8).coerceIn(1, 60)
+                val battery = context.getSystemService(android.os.BatteryManager::class.java)
+                kotlin.concurrent.thread(name = "diag-power", isDaemon = true) {
+                    try {
+                        val samples = LongArray(secs * 5) {
+                            battery.getLongProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW).also { Thread.sleep(200) }
+                        }
+                        // Long.MIN_VALUE: the phone doesn't report it. Unit (uA on most phones) and sign
+                        // (discharging is negative on some, positive on others) are the vendor's.
+                        if (samples.any { it == Long.MIN_VALUE }) app.log.log("power: this phone doesn't report its current")
+                        else {
+                            samples.sort()
+                            app.log.log("power: raw CURRENT_NOW over ${secs}s mean ${samples.average().toLong()}, median ${samples[samples.size / 2]} (${samples.size} samples; uA on most phones)")
+                        }
+                    } catch (e: RuntimeException) {
+                        app.log.log("power: could not read the current: $e")
+                    }
+                }
+            }
+            "depthperf" -> if (arg == "reset") dev.nargarnd.xrbuddy.media.depth.DepthPerf.reset()
+                else app.log.log("depth perf: ${dev.nargarnd.xrbuddy.media.depth.DepthPerf.measures.value}")
+            "glasses" -> when (arg) {
+                "generic" -> app.glassesStore.setForceGeneric(true)
+                "auto" -> app.glassesStore.setForceGeneric(false)
+                // Which link drives VITURE glasses at the next connect: VITURE's SDK or XR Buddy's own protocol.
+                "link:hid", "link:sdk", "link:auto" -> app.viture?.let { v ->
+                    v.linkPreference = arg.substringAfter(':')
+                    app.log.log("glasses link preference: ${v.linkPreference} (now ${v.link.kind}); reconnecting")
+                    v.reconnect()
+                }
+                else -> app.log.log("diag: glasses needs generic|auto|link:hid|link:sdk|link:auto")
+            }
+            "displays" -> when (arg) {
+                "accept" -> app.displays.unknown.value?.let { app.glassesStore.accept(it.key) } ?: app.log.log("diag: no unknown display")
+                "reject" -> app.displays.unknown.value?.let { app.glassesStore.reject(it.key) } ?: app.log.log("diag: no unknown display")
+                "forget" -> app.glassesStore.forgetAll()
+                else -> app.log.log("diag: displays needs accept|reject|forget")
+            }
+            "state" -> app.log.log("session state = ${app.session.state.value}; display mode = ${app.session.displayMode().name}; glasses = ${if (app.viture != null) "viture" else "display-only"}; glasses phase = ${app.glasses.state.value.phase}; link releaseWhenIdle = ${app.glasses.releaseWhenIdle}")
+            "start" -> app.session.requestStart()
+            // The app's garbage so far, from ART's own counters: diff two reports for a rate.
+            "gc" -> app.log.log("gc: " + listOf("gc-count", "gc-time", "bytes-allocated", "bytes-freed")
+                .joinToString(", ") { "$it=${android.os.Debug.getRuntimeStat("art.gc.$it")}" })
+            // As the Stop button: it drops this build's hold on the glasses too.
+            "stop" -> app.session.requestStop()
+            // Glasses sound: their outputs, Android's preferred one for media, what plays where.
+            "audio" -> kotlin.concurrent.thread(name = "diag-audio") { app.log.log("audio: ${app.session.audio.report()}") }
+            // The release build installed next to this one: whether it or this build holds the glasses.
+            "sibling" -> kotlin.concurrent.thread(name = "diag-sibling") { app.log.log("sibling: ${app.session.siblingReport()}") }
+            "wear" -> app.log.log("wear status (cached) = ${app.glasses.state.value.wearStatus}")
+            else -> app.log.log("diag: unknown check '$check'")
+        }
+    }
+
+    companion object { const val ACTION = "dev.nargarnd.xrbuddy.DIAG" }
+}

@@ -1,0 +1,4 @@
+[submodule "third_party/artemis"]
+	path = third_party/artemis
+	url = https://github.com/Nargarnd/moonlight-android.git
+	branch = xr-buddy

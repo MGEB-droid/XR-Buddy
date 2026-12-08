@@ -1,0 +1,295 @@
+package dev.nargarnd.xrbuddy.glasses
+
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * XR Buddy's own implementation of VITURE's USB protocols, with no proprietary code. Worked out for
+ * interoperability; see docs/VITURE-PROTOCOL.md. Models and their message ids: [VitureModel].
+ *
+ * Transport: one HID interface per model, 64-byte interrupt reports. Two packet formats:
+ * - V2 (Gen2): [0] 0x10 · [1] flag · [2..3] message id · [4..5] payload length · [6..7] 16-bit sum
+ *   of the payload · [8..] payload. A reply carries the request id + 0x2000.
+ * - V1 (Gen1): [0..1] FF FE · [2..3] CRC-16/XMODEM of bytes 4..(17 + payload) · [4..5] payload
+ *   length + 12 · [6..13] zero · [14..15] message id · [16..17] zero · [18..] payload.
+ * A reply's payload starts with a status byte (0 = ok). The glasses also send unsolicited reports
+ * (button presses, wear sensor) whose first payload byte is the value.
+ *
+ * Only the Beast is verified on hardware; the rest follows the SDK's per-model branches.
+ */
+class HidLink(private val log: (String) -> Unit) : VitureLink {
+    override val kind = "hid"
+    @Volatile override var stateListener: ((Int, Int) -> Unit)? = null
+    override var poseListener: ((FloatArray, Long) -> Unit)? = null
+    override var rawListener: ((FloatArray, Long, Long) -> Unit)? = null
+
+    /** One decoded report: message id and payload. */
+    class Packet(val msgId: Int, val payload: ByteArray)
+
+    private var connection: UsbDeviceConnection? = null
+    private var iface: UsbInterface? = null
+    private var epIn: UsbEndpoint? = null
+    private var epOut: UsbEndpoint? = null
+    private var reader: Thread? = null
+    @Volatile private var running = false
+    private val replies = LinkedBlockingQueue<Packet>()
+    private lateinit var model: VitureModel
+    private val v1 get() = model.family == VitureFamily.Gen1
+    /** Panel lines (1080 or 1200) of a model without native mode, for its bypass display codes. */
+    private var lines = 1200
+
+    override fun open(device: UsbDevice, connection: UsbDeviceConnection) {
+        model = VitureModel.of(device.productId)
+            ?: throw IllegalStateException("VITURE 0x${device.productId.toString(16)} is not supported without VITURE's SDK")
+        val hid = (0 until device.interfaceCount).map { device.getInterface(it) }
+            .firstOrNull { it.id == model.hidInterface && it.interfaceClass == UsbConstants.USB_CLASS_HID }
+            ?: throw IllegalStateException("HID interface ${model.hidInterface} not found")
+        if (!connection.claimInterface(hid, true)) throw IllegalStateException("claimInterface(${model.hidInterface}) failed")
+        this.connection = connection
+        iface = hid
+        for (i in 0 until hid.endpointCount) {
+            val ep = hid.getEndpoint(i)
+            if (ep.type != UsbConstants.USB_ENDPOINT_XFER_INT) continue
+            if (ep.direction == UsbConstants.USB_DIR_IN) epIn = ep else epOut = ep
+        }
+        if (epIn == null || epOut == null) throw IllegalStateException("HID endpoints not found")
+        running = true
+        reader = Thread(::readLoop, "glasses-hid").apply { isDaemon = true; start() }
+        if (!model.native) {
+            val bypass = get(model.ids.displayGet)
+            lines = if (bypass in 0x31..0x35) 1080 else 1200
+        }
+        log("hid: ${model.name} (${model.family}, interface ${model.hidInterface}${if (model.verified) "" else ", unverified"})")
+    }
+
+    override fun close() {
+        running = false
+        reader?.join(500)
+        reader = null
+        iface?.let { connection?.releaseInterface(it) }
+        connection = null; iface = null; epIn = null; epOut = null
+        replies.clear()
+    }
+
+    private fun readLoop() {
+        val buf = ByteArray(REPORT)
+        while (running) {
+            val c = connection ?: break
+            val n = c.bulkTransfer(epIn, buf, buf.size, 200)
+            if (n <= 0) continue
+            val p = (if (v1) parseV1(buf, n) else parseV2(buf, n)) ?: continue
+            if (!reportIfAny(p)) replies.offer(p)
+        }
+    }
+
+    /** Dispatches an unsolicited report; false when [p] is a reply. */
+    private fun reportIfAny(p: Packet): Boolean {
+        val isReport = if (v1) p.msgId in 0x0301..0x030D else p.msgId and 0xF000 == 0x7000
+        if (!isReport) return false
+        if (p.payload.isEmpty()) return true
+        val value = p.payload[0].toInt() and 0xff
+        val (id, v) = when (p.msgId) {
+            // Gen2
+            0x7122 -> Viture.CB_BRIGHTNESS to value
+            0x7201 -> Viture.CB_VOLUME to value
+            0x7141 -> Viture.CB_DISPLAY_MODE to (if (model.native) value else VitureModel.bypassToNative(value))
+            0x7142 -> Viture.CB_DISPLAY_MODE to value
+            0x7143 -> Viture.CB_NATIVE_DOF to value
+            0x7321 -> Viture.CB_WEAR_STATUS to value
+            0x7330 -> Viture.CB_FILM to value
+            // Gen1
+            0x0301 -> Viture.CB_BRIGHTNESS to value
+            0x0302 -> Viture.CB_DISPLAY_MODE to VitureModel.bypassToNative(value)
+            0x0303 -> Viture.CB_FILM to (if (value > 0) Viture.BEAST_FILM_STEPS else 0)
+            0x0304 -> Viture.CB_VOLUME to value
+            0x030D -> Viture.CB_DISPLAY_MODE to VitureModel.bypassToNative(VitureModel.GEN1_DISPLAY_INDEX.getOrElse(value - 1) { 0 })
+            else -> { log("hid: unhandled report 0x%04X".format(p.msgId)); return true }
+        }
+        stateListener?.invoke(id, v)
+        return true
+    }
+
+    /** Sends [msgId] and returns the matching reply, or null after [timeoutMs]. */
+    private fun request(msgId: Int, payload: ByteArray = ByteArray(0), timeoutMs: Long = 1_000): Packet? {
+        val c = connection ?: return null
+        replies.removeAll { it.msgId == msgId || it.msgId == msgId + REPLY }
+        val packet = if (v1) buildV1(msgId, payload) else buildV2(msgId, payload)
+        if (c.bulkTransfer(epOut, packet, packet.size, 500) < 0) {
+            log("hid: send 0x%04X failed".format(msgId)); return null
+        }
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000
+        while (true) {
+            val left = deadline - System.nanoTime()
+            if (left <= 0) return null
+            val r = replies.poll(left, TimeUnit.NANOSECONDS) ?: return null
+            if (r.msgId == msgId + REPLY || r.msgId == msgId) return r
+        }
+    }
+
+    /** A getter: status byte, then a one-byte value. */
+    private fun get(msgId: Int): Int {
+        val r = request(msgId) ?: return Viture.ERROR_NO_DATA
+        if (r.payload.size < 2) return Viture.ERROR_DATA_PARSE
+        return if (r.payload[0].toInt() == 0) r.payload[1].toInt() and 0xff else Viture.ERROR_DEVICE_REJECTED
+    }
+
+    /**
+     * A setter. [ackRequired] false for the commands the SDK sends without waiting (display mode,
+     * size, distance, recenter, film, duty): the glasses may re-plug the display before answering.
+     */
+    private fun set(msgId: Int, payload: ByteArray, ackRequired: Boolean = true): Int {
+        val r = request(msgId, payload, if (ackRequired) 1_000 else 400)
+            ?: return if (ackRequired) Viture.ERROR_NO_DATA else Viture.SUCCESS
+        if (r.payload.isEmpty()) return Viture.SUCCESS
+        return if (r.payload[0].toInt() == 0) Viture.SUCCESS else Viture.ERROR_DEVICE_REJECTED
+    }
+
+    private fun b(v: Int) = byteArrayOf(v.toByte())
+    private fun u16(v: Int) = byteArrayOf(v.toByte(), (v shr 8).toByte())
+    private inline fun nativeOnly(block: () -> Int) = if (model.native) block() else Viture.ERROR_NOT_SUPPORTED
+
+    override val sdkVersion = "XR Buddy HID"
+    override fun marketName(pid: Int) = VitureModel.of(pid)?.name ?: "VITURE"
+    override fun supportsNativeDof(pid: Int) = VitureModel.of(pid)?.native == true
+    override fun supportsImuFrequency(pid: Int, mode: Int, frequency: Int) = false
+    override fun deviceType() = if (v1) Viture.DEVICE_GEN1 else Viture.DEVICE_GEN2
+    override fun glassesVersion(): String {
+        val r = request(model.ids.version) ?: return ""
+        if (r.payload.isEmpty() || r.payload[0].toInt() != 0) return ""
+        return String(r.payload, 1, r.payload.size - 1, Charsets.US_ASCII).trimEnd('\u0000')
+    }
+    override fun snHash() = ""
+
+    override fun getBrightness() = get(model.ids.brightnessGet)
+    override fun setBrightness(level: Int) =
+        if (level in 0..model.brightnessMax) set(model.ids.brightnessSet, u16(level)) else Viture.ERROR_INVALID_PARAM
+    override fun getVolume() = get(model.ids.volumeGet)
+    override fun setVolume(level: Int) =
+        if (level in 0..model.volumeMax) set(model.ids.volumeSet, u16(level)) else Viture.ERROR_INVALID_PARAM
+    override fun getFilm(): Float {
+        if (model.film == FilmKind.None) return Viture.ERROR_NOT_SUPPORTED.toFloat()
+        val v = get(model.ids.filmGet)
+        if (v < 0) return v.toFloat()
+        return if (model.film == FilmKind.Steps) v / FILM_STEPS else if (v > 0) 1f else 0f
+    }
+    override fun setFilm(fraction: Float): Int {
+        val on = kotlin.math.abs(fraction) > 1e-6f
+        return when (model.film) {
+            FilmKind.Steps -> set(model.ids.filmSet, b(if (on) (fraction * FILM_STEPS).toInt() else 0), ackRequired = false)
+            FilmKind.OnOff -> set(model.ids.filmSet, b(if (on) 1 else 0), ackRequired = false)
+            FilmKind.None -> Viture.ERROR_NOT_SUPPORTED
+        }
+    }
+    override fun getWearStatus() = model.ids.wear?.let { get(it) } ?: Viture.ERROR_NOT_SUPPORTED
+    override fun getDutyCycle() = get(model.ids.dutyGet)
+    override fun setDutyCycle(dutyCycle: Int) =
+        if (dutyCycle in 1..99) set(model.ids.dutySet, b(dutyCycle), ackRequired = false) else Viture.ERROR_INVALID_PARAM
+
+    override fun nativeGetMode() = nativeOnly { get(0x3140) }
+    override fun nativeSetMode(mode: Int) = nativeOnly { set(0x0140, b(mode)) }
+    override fun nativeGetDof() = nativeOnly { get(0x3143) }
+    override fun nativeSetDof(dof: Int) = nativeOnly { set(0x0143, b(dof)) }
+
+    /**
+     * Display mode in the native code space. Glasses without native mode are switched in bypass
+     * mode; their codes are translated both ways so the rest of the app sees one namespace.
+     */
+    override fun nativeGetDisplayMode() =
+        if (model.native) get(0x3142) else get(model.ids.displayGet).let { if (it < 0) it else VitureModel.bypassToNative(it) }
+    override fun nativeSetDisplayMode(mode: Int): Int {
+        if (mode !in 0x31..0x42) return Viture.ERROR_INVALID_PARAM
+        if (model.native) return set(0x0142, b(mode), ackRequired = false)
+        val bypass = VitureModel.nativeToBypass(mode, lines) ?: return Viture.ERROR_NOT_SUPPORTED
+        return set(model.ids.displaySet, b(bypass), ackRequired = false)
+    }
+    override fun nativeGetDisplaySize() = nativeOnly { get(0x3128) }
+    override fun nativeSetDisplaySize(size: Int) =
+        nativeOnly { if (size in 0..4) set(0x0128, b(size), ackRequired = false) else Viture.ERROR_INVALID_PARAM }
+    override fun nativeGetDisplayDistance() = nativeOnly { get(0x3127) }
+    override fun nativeSetDisplayDistance(distance: Int) =
+        nativeOnly { if (distance in 1..10) set(0x0127, b(distance), ackRequired = false) else Viture.ERROR_INVALID_PARAM }
+    override fun nativeGetSideMode() = nativeOnly { get(0x3144) }
+    override fun nativeSetSideMode(enabled: Int) = nativeOnly { set(0x0144, b(enabled)) }
+    override fun nativeRecenter() = nativeOnly { set(0x0130, b(0), ackRequired = false) }
+
+    /** The Beast's bypass display mode (raw); for models without native mode, the translated code. */
+    override fun getDisplayModeSafe() = get(model.ids.displayGet).let {
+        when {
+            it < 0 -> -1
+            model.native -> it
+            else -> VitureModel.bypassToNative(it)
+        }
+    }
+
+    override fun openPoseStream(frequency: Int) = Viture.ERROR_NOT_SUPPORTED
+    override fun closePoseStream() = Viture.SUCCESS
+    override fun openRawStream(frequency: Int) = Viture.ERROR_NOT_SUPPORTED
+    override fun closeRawStream() = Viture.SUCCESS
+
+    companion object {
+        const val REPORT = 64
+        private const val REPLY = 0x2000
+        private const val FILM_STEPS = 8f
+
+        fun supports(pid: Int) = VitureModel.of(pid) != null
+
+        private fun buildV2(msgId: Int, payload: ByteArray): ByteArray {
+            require(payload.size <= REPORT - 8)
+            val p = ByteArray(REPORT)
+            p[0] = 0x10
+            p[2] = msgId.toByte(); p[3] = (msgId shr 8).toByte()
+            p[4] = payload.size.toByte(); p[5] = (payload.size shr 8).toByte()
+            val sum = payload.sumOf { it.toInt() and 0xff }
+            p[6] = sum.toByte(); p[7] = (sum shr 8).toByte()
+            payload.copyInto(p, 8)
+            return p
+        }
+
+        private fun parseV2(b: ByteArray, n: Int): Packet? {
+            if (n < 8) return null
+            val v = b[0].toInt() and 0xff
+            if (v >= 0xf0 || v and 0xf0 == 0) return null
+            val msgId = (b[2].toInt() and 0xff) or ((b[3].toInt() and 0xff) shl 8)
+            val len = (b[4].toInt() and 0xff) or ((b[5].toInt() and 0xff) shl 8)
+            if (len > n - 8) return null
+            return Packet(msgId, b.copyOfRange(8, 8 + len))
+        }
+
+        fun buildV1(msgId: Int, payload: ByteArray): ByteArray {
+            require(payload.size <= REPORT - 18)
+            val p = ByteArray(REPORT)
+            p[0] = 0xFF.toByte(); p[1] = 0xFE.toByte()
+            val len = payload.size + 12
+            p[4] = len.toByte(); p[5] = (len shr 8).toByte()
+            p[14] = msgId.toByte(); p[15] = (msgId shr 8).toByte()
+            payload.copyInto(p, 18)
+            val crc = crc16Xmodem(p, 4, len + 2)
+            p[2] = crc.toByte(); p[3] = (crc shr 8).toByte()
+            return p
+        }
+
+        fun parseV1(b: ByteArray, n: Int): Packet? {
+            if (n < 18 || b[0] != 0xFF.toByte() || b[1] != 0xFE.toByte()) return null
+            val len = (b[4].toInt() and 0xff) or ((b[5].toInt() and 0xff) shl 8)
+            if (len < 12 || len - 12 > n - 18) return null
+            val msgId = (b[14].toInt() and 0xff) or ((b[15].toInt() and 0xff) shl 8)
+            return Packet(msgId, b.copyOfRange(18, 18 + len - 12))
+        }
+
+        /** CRC-16/XMODEM: polynomial 0x1021, initial value 0, not reflected. */
+        fun crc16Xmodem(b: ByteArray, from: Int, count: Int): Int {
+            var crc = 0
+            for (i in from until from + count) {
+                crc = crc xor ((b[i].toInt() and 0xff) shl 8)
+                repeat(8) { crc = if (crc and 0x8000 != 0) (crc shl 1) xor 0x1021 else crc shl 1 }
+                crc = crc and 0xffff
+            }
+            return crc
+        }
+    }
+}

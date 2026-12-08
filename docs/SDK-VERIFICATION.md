@@ -1,0 +1,100 @@
+# VITURE SDK verification on this Beast
+
+Which firmware-gated SDK features this unit actually supports. Fill the table from one session
+with the tools in **Diagnostics › Glasses SDK checks** (or over adb, below). Each green row unlocks
+the matching [issue](https://github.com/Nargarnd/XR-Buddy/issues).
+
+## What the SDK offers that the app does not use
+
+| Capability | SDK API | Gate |
+|---|---|---|
+| Host IMU pose stream | `open_imu(POSE)`, float[7] `[roll,pitch,yaw,qw,qx,qy,qz]` NWU + timestamp | 2.3 notes: never fires on Beast; 2.4 needs a firmware update |
+| Host IMU raw stream | `open_imu(RAW)`, float[10] gyro/accel/mag/temp + timestamp + vsync, up to 1000 Hz | likely works; extra USB traffic |
+| 3D SBS | `native_set_display_mode(0x3A)` | re-plugs the display like Wide canvas |
+| 120 Hz / 1080p native modes | codes 0x31..0x42 | firmware accepts a subset |
+| Display-mode callback | state callback id 2 | handled now (`refreshAll` on receipt) |
+| Duty cycle | `get/set_duty_cycle` 0..100 | Beast support unknown |
+| Pass-through camera | `xr_camera_provider_*`, UVC 0C45:6368, 1080p30 MJPEG | device may not be exposed |
+| SDK log hook, sn hash, device type | `set_log_hook`, `get_sn_hash`, `get_device_type` | done (log + "Glasses info") |
+
+Not in the SDK at all: colour profiles, auto-brightness, auto-shutdown, spatial audio, button
+remap, firmware update, battery, follow speed, 6DoF (Luma Ultra only).
+
+## Session script (about 20 minutes)
+
+Settings › Advanced: **Glasses USB link = Always**, **Glasses SDK log = Debug**. Keep Diagnostics
+open; tap **Copy** on the log at the end and paste it below the table.
+
+1. Plug in. Expect `Glasses connected … fw= type= sn=` and `Glasses display: … @60.0 Hz`.
+2. Press the glasses buttons: brightness, volume, film, long-press L+ for the OSD mode. Expect `glasses callback id=…` lines, including id 2 and the raw id 3 value.
+3. Take the glasses off for 5 s and put them back on. Expect id 5 `0` then `1`. **Glasses info** shows the `wear=` read-back.
+4. **Try display mode**, one code per tap, let each revert: 1920x1200 @120, 1920x1080 @120, 1920x1080 @60, UltraWide 3840x1200 @120, 3D SBS 3840x1200 @120, 3D SBS 3840x1200 @60, 3D SBS 3840x1080 @60, UltraWide 3840x1080 @60, UltraWide 3840x1200 @60, 1920x1200 @90. Note `set=`, `readback=` and the `Glasses display: … @Hz` line after the re-plug.
+5. **Glasses info** shows `duty=`; if it is a percentage, tap **Duty 42** then **Duty 98** and watch the panel.
+6. **IMU pose 5 s** and **IMU raw 5 s** (native mode, Anchor). If both report 0 samples, **IMU in bypass** (re-plugs the display).
+7. **List USB devices**: look for `0c45:6368`.
+8. Audio: 2 minutes of music in a session. Diag `audio` should list the glasses' `hdmi` output as preferred for media (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md), crackling sound); note any crackle.
+
+### Over adb (debug build)
+
+```powershell
+adb shell am broadcast -n dev.nargarnd.xrbuddy.debug/dev.nargarnd.xrbuddy.session.DiagReceiver -a dev.nargarnd.xrbuddy.DIAG --es check info
+adb shell am broadcast -n dev.nargarnd.xrbuddy.debug/dev.nargarnd.xrbuddy.session.DiagReceiver -a dev.nargarnd.xrbuddy.DIAG --es check imu_raw
+adb shell am broadcast -n dev.nargarnd.xrbuddy.debug/dev.nargarnd.xrbuddy.session.DiagReceiver -a dev.nargarnd.xrbuddy.DIAG --es check mode:36
+adb logcat --pid=$(adb shell pidof dev.nargarnd.xrbuddy.debug) -s XrBuddy XrBuddyGlasses libglasses
+```
+
+Checks: `info`, `imu_pose`, `imu_raw`, `imu_bypass`, `duty:<n>`, `mode:<hex>`, `keep`, `standard`,
+`usb`, `sdklog:<0..3>`, `link:<ondemand|session|always>`, `connect`, `wear`, `hz120:<0|1>`,
+`canvas:<standard|wide|sbs>`, `dof:<0|1|2>`, `side:<0|1>`, `brightness:<n>`, `size:<n>`,
+`distance:<n>`, `film:<n>`, `preset:<name>`, `sbs:<play|file:<path>|pause|seek:<ms>|stop|format:<auto|full|half>|gpuprep:<0|1>|depthredraw:<0|1>|depthoverlap:<0|1>>` (gpuprep: the depth input prepared on the GPU or the CPU; depthredraw:1: a full redraw for every depth map, as before 0.4.0; depthoverlap:0: each map normalised before the model takes the next input, as before 0.4.0),
+`display`, `state`, `start`, `stop` (as the Stop button), `gc` (ART's garbage counters so far: collections, their time, bytes allocated and freed), `sibling` (whether the release or the debug build holds the glasses;
+[BUILDING.md](BUILDING.md)), `audio` (the glasses' sound outputs and the one preferred for media),
+`npu[:on|off|download|install:<path>|recompile|remove]` (AI 3D on the Snapdragon NPU: state, chip,
+compiled models; `install:` takes a file the app can read, such as
+`/sdcard/Android/data/dev.nargarnd.xrbuddy.debug/files/qnn-runtime-2.52.0.aar`; `recompile` forgets
+the compiled models, so the next AI 3D start runs the GPU-then-NPU path).
+
+## Outcome (2026-10-29, driven over adb)
+
+| Question | Result |
+|---|---|
+| Firmware string | `20.0.01.026_20260716`, SDK 2.4.0, device type 1 (Gen2), sn hash readable |
+| Accepted native display modes and achieved Hz | **0x36 1920x1200 @120: Android renders at 120.0 Hz (`renderFrameRate 120.00001`).** Switching to it re-plugs the display, like every mode change (timings below). On Android 16 the display dropped for about 3 s and HyperOS re-added it disabled until confirmed or `cmd display enable-display 2` was run (the app does that). 0x31 1920x1080@60, 0x33 1920x1080@120 (readback only), 0x37 SBS 3840x1080@60, 0x3A SBS 3840x1200@60, 0x3D UltraWide 3840x1080@60, 0x40 UltraWide 3840x1200@60 all accepted; the resolution changes re-plug the display (session restarts). Firm rejections (`usb exec error`): 0x35 1200p90, 0x3C SBS 1200p120, 0x42 UltraWide 1200p120. The display-mode callback confirms a mode 2.5–3 s after the command; a read-back before that can still give the old mode. |
+| Display-mode callback (id 2) fires | Yes, on every change. Payload is the **native** code (52 = 0x34, 54 = 0x36, 49 = 0x31, 55 = 0x37, 61 = 0x3D). |
+| Film callback raw value (steps or voltage) | **Steps 0..8** (values 6, 7, 8 seen while pressing R+/R-), so `State.film = value` is right. Brightness (id 0: 4..6), volume (id 1: 9..14) and DoF (id 4: 2 Follow, 0 Off, 1 Anchor) all arrive from the physical buttons while the link is held. A long press on R1 (recenter) makes libglasses log `ProtocolParserV2: Payload length invalid: 0`; harmless. |
+| Wear status callback / `wear=` read-back | `get_wear_status` answers (0 on the desk). Callback id 5 fires both ways with the link held: `1` on wearing, `0` about 10–20 s after the glasses come off (a 5 s removal is too short to be reported), `1` again on wearing. The wear-off unlock in `SessionManager` is therefore trustworthy with the default "In session" link policy. |
+| Duty cycle readable / settable | Readable (38 % at brightness 5). `set_duty_cycle(42)` returns ok but the read-back stays 38 %: no effect. Treat as read-only. |
+| IMU pose samples in native mode | 0. `open_imu(POSE)` returns -3 (usb exec error) in native **and** in bypass mode: no fused pose on this firmware. |
+| IMU raw samples in native mode / in bypass | 301 samples in 5 s at 60 Hz in both modes. Payload [gyro xyz, accel xyz (g), mag xyz, temperature °C] + timestamp + vsync; `is_product_support_imu_frequency` says 60–1000 Hz for both modes. |
+| Camera UVC device present | **Yes**: `0c45:6368 "USB 2.0 Camera"` enumerates next to the control device (0x1201) and the USB audio devices (Beast speakers + 0x1102 microphone). |
+| Audio crackle: In session vs On demand | No crackle noticed with the link held in session (2 min of music) nor on demand. Holding the link is safe; "In session" stays the default. |
+
+Switching to bypass mode (`native_set_mode(0)`) and back did not re-plug the display.
+
+### Display re-plugs on Android 17 (2026-12-03)
+
+One phone, one firmware: POCO F8 Ultra on Android 17 (HyperOS), Beast firmware as above. Times
+from the system log (`SDMHotPlug`, `DisplayManagerService`) and from `XrBuddy`, counted from the
+diag command.
+
+- Every display-mode change measured was a DisplayPort re-plug. The link drops 0.1–0.2 s after the
+  command and is back 1.0–1.2 s later; the logical display is removed and added again **with the
+  same id**. Seen in all 9 switches between 60 and 120 Hz (0x34 ↔ 0x36) captured with the system log, and in each of
+  Standard ↔ UltraWide, UltraWide ↔ 3D SBS and 3D SBS → Standard.
+- Head tracking makes no difference: 60 ↔ 120 Hz with Anchor, Follow and Off, once in each
+  direction, dropped the link for 1.03–1.19 s every time.
+- The glasses offer one display mode at a time (`supportedModes` has a single entry), so Android
+  cannot change the refresh rate by itself, and the switch is a single command with nothing to
+  order differently. No seamless 60 ↔ 120 Hz switch was found.
+- An earlier probe (October, Android 16) noted the switch as seamless. The app waits 1.2 s before
+  it believes a display is gone, so a re-plug this short showed in its log as nothing but a new
+  refresh rate; that probe most likely met the same re-plug.
+- The app has the display back 1.4–1.7 s after the command and the restarted session is active at
+  2.6–3.1 s.
+
+### Consequences for the roadmap
+
+- 120 Hz at 1200p: **implemented** (Settings › Glasses display › "120 Hz", default on). Applied by the standard mode at session start; the toggle re-plugs the display, the session restarts and brings the open apps back. UltraWide stays at 60.
+- Raw IMU is the only host-side motion source: head gestures are feasible (gyro only, no fusion); a head-pointer would need our own integration with drift reset on recenter.
+- 3D SBS and 1080p canvases are real options with the existing Wide-canvas re-plug path.
+- Duty cycle and pose are dead ends on this firmware. The camera is worth a Tier 3 prototype.

@@ -1,0 +1,864 @@
+package dev.nargarnd.xrbuddy.glasses
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Owns the USB permission flow and the single libglasses provider handle.
+ *
+ * Lessons from the VITURE demo on this phone: the permission broadcast can fire twice for one
+ * grant, and a second create() on the same device breaks the first session. This class keeps
+ * exactly one connection and ignores duplicate grants.
+ *
+ * All SDK calls run on a dedicated worker thread ([worker]); they are synchronous USB round trips.
+ */
+class GlassesController(
+    private val context: Context,
+    private val log: (String) -> Unit,
+) : XrGlasses {
+    data class State(
+        val phase: Phase = Phase.Disconnected,
+        val device: UsbDevice? = null,
+        val marketName: String = "",
+        val firmware: String = "",
+        val sdkVersion: String = "",
+        val deviceType: Int = -1,
+        /** SHA-256 of the board serial (hex), "" if the firmware refused it. */
+        val snHash: String = "",
+        val supportsNativeDof: Boolean = false,
+        val nativeMode: Int = -1,
+        val dof: Int = -1,
+        val brightness: Int = -1,
+        val volume: Int = -1,
+        val film: Int = -1,
+        val displaySize: Int = -1,
+        val displayDistance: Int = -1,
+        val sideMode: Int = -1,
+        val wearStatus: Int = -1,
+        val displayMode: Int = -1,
+        val lastError: String = "",
+    )
+
+    enum class Phase { Disconnected, WaitingPermission, Connecting, Connected, Error }
+
+    private val _state = MutableStateFlow(State())
+    override val state: StateFlow<State> = _state
+
+    /** VITURE glasses: everything the app uses today (narrowed per model later). */
+    /** What the connected model allows ([VitureModel]); the Beast's set until a model is known. */
+    private val _capabilities = MutableStateFlow(GlassesCapabilities.VITURE_BEAST)
+    override val capabilities: StateFlow<GlassesCapabilities> = _capabilities
+
+    /** True while a VITURE control device is on USB, whether or not the link is open. */
+    private val _usbPresent = MutableStateFlow(false)
+    override val usbPresent: StateFlow<Boolean> = _usbPresent
+
+    private val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
+    private val thread = HandlerThread("glasses-sdk").apply { start() }
+    private val worker = Handler(thread.looper)
+
+    private var connection: UsbDeviceConnection? = null
+
+    /**
+     * Which link drives the glasses: "auto" uses VITURE's libglasses when the app was built with it
+     * and XR Buddy's own protocol ([HidLink]) otherwise; "hid" and "sdk" force one (diagnostics).
+     * Takes effect at the next connect.
+     */
+    @Volatile var linkPreference: String = "auto"
+
+    /** The link of the current (or last) connection. */
+    @Volatile var link: VitureLink = if (GlassesBridge.available) SdkLink() else HidLink(log)
+        private set
+
+    private fun chooseLink(pid: Int): VitureLink {
+        val hidOk = HidLink.supports(pid)
+        val useHid = when (linkPreference) {
+            "hid" -> hidOk
+            "sdk" -> !GlassesBridge.available
+            else -> !GlassesBridge.available
+        }
+        if (useHid && !hidOk) throw IllegalStateException("glasses 0x${pid.toString(16)} need VITURE's SDK, which this build doesn't include")
+        return if (useHid) HidLink(log) else SdkLink()
+    }
+
+    /** VITURE products this build can drive: everything the SDK knows, or the Gen2 ids of [HidLink]. */
+    private fun isKnownProduct(pid: Int) =
+        if (GlassesBridge.available) GlassesBridge.isProductIdValid(pid) else HidLink.supports(pid)
+    @Volatile private var pendingPermissionFor: String? = null
+    private var receiverRegistered = false
+
+    /** When true, a VITURE device appearing on USB is opened immediately (set by the session). */
+    @Volatile override var autoConnect: Boolean = false
+
+    /**
+     * False while another app drives the glasses (XR Buddy's other build, installed next to this
+     * one): no link is opened then, and commands asked for meanwhile are dropped. Set by the app.
+     */
+    @Volatile var linkAllowed: () -> Boolean = { true }
+    private var refusedLogged = false
+
+    /**
+     * When true, the USB control link is closed after [IDLE_RELEASE_MS] without commands and
+     * reopened on demand. While released no state callbacks (buttons, wear sensor) arrive.
+     * Flipping it re-arms or cancels the pending release immediately.
+     */
+    @Volatile override var releaseWhenIdle: Boolean = true
+        set(value) {
+            val changed = field != value
+            field = value
+            if (changed) worker.post { if (value) scheduleIdleRelease() else worker.removeCallbacks(idleRelease) }
+        }
+
+    /** Native display mode applied by [applyStandardMode]; persisted by the session. */
+    @Volatile override var preferredDisplayMode: Int = Viture.NATIVE_DISPLAY_1920_1200_60
+    override var onPreferredDisplayModeChanged: ((Int) -> Unit)? = null
+
+    /**
+     * Prefer 1920x1200 @120 Hz (0x36) over @60 (0x34) for the standard canvas. Verified on the Beast:
+     * Android renders at 120 Hz. The switch is a DisplayPort re-plug (the glasses offer one mode at
+     * a time): about 1.1 s on Android 17, whatever the head tracking is set to; see
+     * docs/SDK-VERIFICATION.md. UltraWide stays at 60.
+     */
+    @Volatile var prefer120Hz: Boolean = false
+        private set
+
+    /** The standard (non-wide) canvas code for the current refresh preference. */
+    fun standardDisplayMode(): Int = Canvas.Standard.code(prefer120Hz)
+
+    /**
+     * The canvas the glasses are in, or the one they were last asked for while that switch is still
+     * on its way: the mode read back from the glasses lags a switch, and a caller that decides from
+     * it (what to go back to after a film, whether a switch is needed) must see what was asked.
+     */
+    override val currentCanvas: Canvas?
+        get() = asked?.takeIf { SystemClock.uptimeMillis() < it.until }?.canvas ?: Canvas.of(_state.value.displayMode)
+
+    /** The canvas of the newest [setCanvas] call and until when (uptime ms) it is trusted. */
+    private class Asked(val canvas: Canvas, val until: Long)
+    @Volatile private var asked: Asked? = null
+    private val canvasAsked: Canvas? get() = asked?.canvas
+
+    /** Uptime of the last display-mode command. Worker thread only. */
+    private var modeSentAt = 0L
+
+    /**
+     * Sends a display-mode command once the one before it has settled. The glasses re-plug the
+     * display for every mode change and lose or misread a command that arrives while they do
+     * (seen on the Beast: a command 2.0 s after another was dropped, one 2.4 s after was taken;
+     * overlapping canvas commands left it in a canvas nobody asked for). Blocks the
+     * worker for up to [MODE_SETTLE_MS]. Worker thread only.
+     */
+    private fun sendDisplayMode(mode: Int): Int {
+        awaitModeSettled()
+        val r = link.nativeSetDisplayMode(mode)
+        modeSentAt = SystemClock.uptimeMillis()
+        return r
+    }
+
+    /** Waits out the switch a display-mode command started; after it the mode read back is true again. Worker thread only. */
+    private fun awaitModeSettled() {
+        val wait = modeSentAt + MODE_SETTLE_MS - SystemClock.uptimeMillis()
+        if (wait > 0) {
+            log("display mode: waiting $wait ms for the previous switch to settle")
+            Thread.sleep(wait)
+        }
+    }
+
+    /**
+     * Changes the refresh preference and, when the standard canvas is in use, applies it live.
+     * The display re-plugs within 1.5 s; the display-mode callback confirms the mode 2.5–3 s after
+     * the command.
+     */
+    override fun setPrefer120Hz(on: Boolean) {
+        prefer120Hz = on
+        if (Canvas.of(preferredDisplayMode) != Canvas.Standard) return
+        val target = standardDisplayMode()
+        if (preferredDisplayMode == target) return
+        preferredDisplayMode = target
+        // No glasses on USB: the preference is applied by the next session start instead.
+        if (findGlasses() == null) return
+        runWhenConnected {
+            if (link.nativeGetMode() != Viture.MODE_NATIVE) return@runWhenConnected
+            awaitModeSettled()
+            // The preference was flipped back while this waited: nothing to send.
+            if (preferredDisplayMode != target) return@runWhenConnected
+            val r = sendDisplayMode(target)
+            report("native_set_display_mode(${Viture.nativeDisplayModeName(target)})", r)
+            log("refresh: ${Viture.nativeDisplayModeName(target)}: ${Viture.describe(r)}")
+            refreshAll()
+        }
+    }
+
+    /** Result of a Diagnostics display-mode probe: (code, accepted by the firmware). */
+    var onProbeResult: ((Int, Boolean) -> Unit)? = null
+
+    /** True while a probed display mode is held; [applyStandardMode] leaves the display mode alone. */
+    @Volatile var probing: Boolean = false
+        private set
+
+    private val pendingActions = ArrayDeque<() -> Unit>()
+    /** IMU stream currently open on the worker (-1 none), so teardown can close it first. */
+    private var imuOpenMode = -1
+
+    private val idleRelease = Runnable {
+        if (releaseWhenIdle && _state.value.phase == Phase.Connected && !probing && imuOpenMode < 0) {
+            log("Glasses link idle; releasing USB")
+            teardownLocked()
+            _state.update { it.copy(phase = Phase.Disconnected, lastError = "", nativeMode = -1) }
+        }
+    }
+
+    /** Runs [action] on the worker with an open link, connecting first if needed. */
+    fun runWhenConnected(action: () -> Unit) {
+        worker.removeCallbacks(idleRelease)
+        when (_state.value.phase) {
+            Phase.Connected -> worker.post { action(); scheduleIdleRelease() }
+            else -> {
+                synchronized(pendingActions) { pendingActions.addLast(action) }
+                connect()
+            }
+        }
+    }
+
+    private fun scheduleIdleRelease() {
+        worker.removeCallbacks(idleRelease)
+        if (releaseWhenIdle) worker.postDelayed(idleRelease, IDLE_RELEASE_MS)
+    }
+
+    private fun drainPending() {
+        val actions = synchronized(pendingActions) { val l = pendingActions.toList(); pendingActions.clear(); l }
+        actions.forEach { it() }
+        scheduleIdleRelease()
+    }
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_USB_PERMISSION -> {
+                    val device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    // De-duplicate: only act on the grant we are waiting for, once.
+                    if (pendingPermissionFor != device.deviceName) return
+                    pendingPermissionFor = null
+                    if (granted) open(device) else {
+                        log("USB permission denied for ${device.productName}")
+                        _state.update { it.copy(phase = Phase.Disconnected, lastError = "USB permission denied") }
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    val device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
+                    log("USB attached: ${device.productName} ${device.vendorId.toString(16)}:${device.productId.toString(16)} (${device.deviceName})")
+                    if (device.vendorId == Viture.VENDOR_ID && isKnownProduct(device.productId)) {
+                        log("VITURE USB device attached (pid 0x${device.productId.toString(16)})")
+                        _usbPresent.value = true
+                        if (autoConnect) connect(device)
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java) ?: return
+                    log("USB detached: ${device.productName} ${device.vendorId.toString(16)}:${device.productId.toString(16)} (${device.deviceName})")
+                    if (device.deviceName == _state.value.device?.deviceName) {
+                        log("Glasses USB detached")
+                        disconnect()
+                    }
+                    if (device.vendorId == Viture.VENDOR_ID) _usbPresent.value = findGlasses() != null
+                }
+            }
+        }
+    }
+
+    fun attach() {
+        if (receiverRegistered) return
+        // Our own permission result is app-private; the attach/detach broadcasts come from the system.
+        context.registerReceiver(receiver, IntentFilter(ACTION_USB_PERMISSION), Context.RECEIVER_NOT_EXPORTED)
+        val system = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        context.registerReceiver(systemReceiver, system, Context.RECEIVER_EXPORTED)
+        receiverRegistered = true
+        _usbPresent.value = findGlasses() != null
+        if (GlassesBridge.available) {
+            // libglasses' own log lines (firmware rejections such as "Report message not supported").
+            GlassesBridge.logListener = { level, tag, message -> log("sdk/$tag${if (level == Viture.LOG_ERROR) " ERROR" else ""}: $message") }
+            GlassesBridge.installLogHook()
+        }
+    }
+
+    /** 0 off, 1 errors, 2 info, 3 debug. Debug is noisy; meant for a verification session. */
+    fun setSdkLogLevel(level: Int) { if (GlassesBridge.available) GlassesBridge.setLogLevel(level.coerceIn(Viture.LOG_NONE, Viture.LOG_DEBUG)) }
+
+    private val systemReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) = receiver.onReceive(ctx, intent)
+    }
+
+    fun detach() {
+        if (receiverRegistered) {
+            context.unregisterReceiver(receiver)
+            context.unregisterReceiver(systemReceiver)
+            receiverRegistered = false
+        }
+        link.stateListener = null
+        if (GlassesBridge.available) GlassesBridge.logListener = null
+    }
+
+    /** Any attached VITURE control device (VID 0x35CA) known to the SDK. */
+    override fun findGlasses(): UsbDevice? = usb.deviceList.values.firstOrNull {
+        it.vendorId == Viture.VENDOR_ID && isKnownProduct(it.productId)
+    }
+
+    /** Starts the permission flow (or opens directly if already permitted). Idempotent. */
+    override fun connect() = connect(findGlasses())
+
+    fun connect(device: UsbDevice?) {
+        if (device == null) {
+            log("connect: no VITURE control device on USB yet")
+            _state.update { it.copy(phase = Phase.Disconnected, lastError = "No VITURE glasses on USB (yet)") }
+            return
+        }
+        val cur = _state.value
+        if (cur.phase == Phase.Connected && cur.device?.deviceName == device.deviceName) return
+        if (!linkAllowed()) {
+            if (!refusedLogged) log("connect: the glasses are in use by another XR Buddy build; not opening the link")
+            refusedLogged = true
+            synchronized(pendingActions) { pendingActions.clear() }
+            return
+        }
+        refusedLogged = false
+        if (cur.phase == Phase.Connecting) return
+        if (pendingPermissionFor == device.deviceName) { log("connect: still waiting for USB permission"); return }
+
+        if (usb.hasPermission(device)) {
+            open(device)
+        } else {
+            pendingPermissionFor = device.deviceName
+            _state.update { it.copy(phase = Phase.WaitingPermission, device = device) }
+            val pi = PendingIntent.getBroadcast(
+                context, 0,
+                Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            usb.requestPermission(device, pi)
+        }
+    }
+
+    private fun open(device: UsbDevice) {
+        _state.update { it.copy(phase = Phase.Connecting, device = device, lastError = "") }
+        worker.post {
+            // Checked again here: the other XR Buddy build may have taken the glasses since connect()
+            // asked, and its hand-over (closeIfRefusedAndWait) runs on this thread too.
+            if (!linkAllowed()) {
+                log("connect: the glasses are in use by another XR Buddy build; not opening the link")
+                synchronized(pendingActions) { pendingActions.clear() }
+                _state.update { it.copy(phase = Phase.Disconnected) }
+                return@post
+            }
+            try {
+                connection?.close()
+                val conn = usb.openDevice(device) ?: throw IllegalStateException("openDevice returned null")
+                connection = conn
+                val pid = device.productId
+                link = chooseLink(pid)
+                link.stateListener = ::onDeviceState
+                link.open(device, conn)
+                _capabilities.value = VitureModel.of(pid)?.let { m ->
+                    // The SDK bridge has no bypass display-mode setter: models without native mode can't switch canvas through it.
+                    m.capabilities(camera = m.native).let { if (link is SdkLink && !m.native) it.copy(canvases = emptySet()) else it }
+                } ?: GlassesCapabilities.VITURE_BEAST
+
+                val supportsNative = link.supportsNativeDof(pid)
+                val name = link.marketName(pid)
+                val fw = link.glassesVersion()
+                val type = link.deviceType()
+                val sn = link.snHash()
+                log("Glasses connected (${link.kind}): $name pid=0x${pid.toString(16)} fw=$fw sdk=${link.sdkVersion} type=$type nativeDof=$supportsNative sn=${sn.take(12).ifEmpty { "n/a" }}")
+                _state.update {
+                    it.copy(
+                        phase = Phase.Connected, marketName = name, firmware = fw,
+                        sdkVersion = link.sdkVersion, deviceType = type, snHash = sn,
+                        supportsNativeDof = supportsNative,
+                    )
+                }
+                refreshAll()
+                drainPending()
+            } catch (t: Throwable) {
+                log("Glasses connect failed: ${t.message}")
+                teardownLocked()
+                _state.update { it.copy(phase = Phase.Error, lastError = t.message ?: t.toString()) }
+            }
+        }
+    }
+
+    fun disconnect() {
+        pendingPermissionFor = null
+        asked = null
+        worker.post {
+            teardownLocked()
+            _state.value = State()
+        }
+    }
+
+    /**
+     * For a hand-over to another process, which opens the glasses once this returns: on the worker,
+     * closes the link if [linkAllowed] now refuses it, and waits for that, at most [timeoutMs].
+     * Decided on the worker, so a link opened or claimed for a session meanwhile is judged as it
+     * stands. True when a link was closed, false when there was none to close or it is allowed,
+     * null when the worker didn't get to it in time. Not on the worker thread.
+     */
+    fun closeIfRefusedAndWait(timeoutMs: Long): Boolean? {
+        check(android.os.Looper.myLooper() != thread.looper) { "closeIfRefusedAndWait on the worker" }
+        val done = java.util.concurrent.CountDownLatch(1)
+        var closed = false
+        worker.post {
+            try {
+                if (_state.value.phase != Phase.Disconnected && !linkAllowed()) {
+                    pendingPermissionFor = null
+                    synchronized(pendingActions) { pendingActions.clear() }
+                    teardownLocked()
+                    _state.value = State()
+                    closed = true
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        return if (done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) closed else null
+    }
+
+    /** Closes the link and opens it again (picking the link anew), in order on the worker. */
+    fun reconnect() {
+        pendingPermissionFor = null
+        asked = null
+        worker.post {
+            teardownLocked()
+            _state.value = State()
+            android.os.Handler(android.os.Looper.getMainLooper()).post { connect() }
+        }
+    }
+
+    /** Worker thread only. Closes any IMU stream first: the SDK wants close_imu before stop(). */
+    private fun teardownLocked() {
+        closeImuLocked()
+        runCatching { link.close() }
+        connection?.close()
+        connection = null
+    }
+
+    private fun closeImuLocked(): Int {
+        val mode = imuOpenMode
+        if (mode < 0) return Viture.SUCCESS
+        imuOpenMode = -1
+        link.poseListener = null
+        link.rawListener = null
+        return runCatching {
+            if (mode == Viture.IMU_MODE_POSE) link.closePoseStream() else link.closeRawStream()
+        }.getOrDefault(Viture.ERROR_UNKNOWN)
+    }
+
+    private fun check(code: Int, what: String) {
+        if (code != Viture.SUCCESS) throw IllegalStateException("$what failed: ${Viture.describe(code)}")
+    }
+
+    /** Re-reads every value we display. */
+    fun refreshAll() = worker.post {
+        if (_state.value.phase != Phase.Connected) return@post
+        _state.update { readAllLocked(it) }
+    }
+
+    /** Worker thread only. */
+    private fun readAllLocked(s: State): State {
+        val nativeMode = link.nativeGetMode()
+        return s.copy(
+            brightness = link.getBrightness(),
+            volume = link.getVolume(),
+            film = filmToSteps(link.getFilm()),
+            nativeMode = nativeMode,
+            dof = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDof() else -1,
+            displaySize = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplaySize() else -1,
+            displayDistance = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayDistance() else -1,
+            sideMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetSideMode() else -1,
+            wearStatus = link.getWearStatus(),
+            displayMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayMode() else link.getDisplayModeSafe(),
+        )
+    }
+
+    /**
+     * Switches the canvas (Standard 1920x1200, UltraWide or 3D SBS 3840x1200). This is a
+     * DisplayPort renegotiation, so the display disappears and comes back (the session restarts).
+     * Falls back to the 1080-line variant if the firmware refuses the 1200-line code.
+     */
+    override fun setCanvas(canvas: Canvas) {
+        // From now on this is the canvas to count on; the command may wait for a switch in flight.
+        val request = Asked(canvas, SystemClock.uptimeMillis() + CANVAS_ASKED_MS)
+        synchronized(askedLock) { asked = request }
+        runWhenConnected {
+            if (_state.value.phase != Phase.Connected) { forgetAsked(canvas); return@runWhenConnected }
+            awaitModeSettled()
+            // Several calls can queue up behind a switch (a film opened and closed again at once):
+            // only the newest counts, and none is needed when the glasses are already there.
+            if (canvasAsked != canvas) { log("Glasses canvas -> ${canvas.label} skipped: ${canvasAsked?.label} was asked for since"); return@runWhenConnected }
+            val now = link.nativeGetDisplayMode()
+            if (Canvas.of(now) == canvas) {
+                log("Glasses canvas -> ${canvas.label}: already there")
+                // They may have got there on their own (their buttons, a command taken late): this is
+                // now the mode to keep, as if it had been sent, or the next session start reverts it.
+                if (now != preferredDisplayMode) {
+                    preferredDisplayMode = now
+                    onPreferredDisplayModeChanged?.invoke(now)
+                }
+                _state.update { it.copy(displayMode = now) }
+                forgetAsked(canvas)
+                refreshAll()
+                return@runWhenConnected
+            }
+            // The glasses pan UltraWide with head tracking: it only works in Anchor.
+            if (canvas == Canvas.UltraWide && link.nativeGetDof() != Viture.DOF_3) {
+                log("UltraWide needs Anchor; switching head tracking to Anchor first")
+                report("native_set_dof", link.nativeSetDof(Viture.DOF_3))
+            }
+            var mode = canvas.code(prefer120Hz)
+            var r = sendDisplayMode(mode)
+            val fallback = canvas.fallback
+            if (r != Viture.SUCCESS && fallback != null) {
+                mode = fallback
+                modeSentAt = 0L // refused: nothing is switching
+                r = sendDisplayMode(mode)
+            }
+            report("native_set_display_mode(${canvas.label})", r)
+            if (r == Viture.SUCCESS) {
+                preferredDisplayMode = mode
+                onPreferredDisplayModeChanged?.invoke(mode)
+                // The read-back catches up within the settle time; until then the asked canvas stands,
+                // and a read once it has settled makes currentCanvas true again without a callback.
+                synchronized(askedLock) { if (asked === request) asked = Asked(canvas, SystemClock.uptimeMillis() + MODE_SETTLE_MS) }
+                worker.postDelayed({ refreshAll() }, MODE_SETTLE_MS)
+                log("Glasses canvas -> ${canvas.label} (${Viture.nativeDisplayModeName(mode)}); expect a display re-plug")
+            } else {
+                modeSentAt = 0L
+                forgetAsked(canvas)
+            }
+            refreshAll()
+        }
+    }
+
+    /** [canvas] was not sent or not taken: the glasses' own report counts again. */
+    private fun forgetAsked(canvas: Canvas) {
+        synchronized(askedLock) { if (asked?.canvas == canvas) asked = null }
+    }
+
+    /** Orders the worker's updates of [asked] against a newer [setCanvas] (which only replaces it). */
+    private val askedLock = Any()
+
+    /**
+     * Puts a native-DoF device into the mode XR Buddy expects: native mode, 1920x1200@60,
+     * on-glasses 3DoF (Anchor), recentered. Safe to call when already in that mode.
+     */
+    override fun applyStandardMode(dof: Int) = runWhenConnected { applyStandardModeLocked(dof) }
+
+    /** Worker thread only. */
+    private fun applyStandardModeLocked(dof: Int) {
+        if (_state.value.phase != Phase.Connected || !_state.value.supportsNativeDof) return
+        // Only change what differs: re-entering native mode resets the display mode on the glasses.
+        if (link.nativeGetMode() != Viture.MODE_NATIVE) {
+            report("native_set_mode", link.nativeSetMode(Viture.MODE_NATIVE))
+        }
+        // A session start often follows a mode change (the re-plug restarts it): the mode read back
+        // is only true once that switch has settled, and sending the mode again before would be lost.
+        awaitModeSettled()
+        val currentMode = link.nativeGetDisplayMode()
+        if (probing) {
+            log("standard mode: display-mode probe in progress, leaving ${Viture.nativeDisplayModeName(currentMode)} alone")
+        } else if (currentMode != preferredDisplayMode) {
+            var r = sendDisplayMode(preferredDisplayMode)
+            if (r != Viture.SUCCESS) { Thread.sleep(1500); modeSentAt = 0L; r = sendDisplayMode(preferredDisplayMode) }
+            report("native_set_display_mode(0x${preferredDisplayMode.toString(16)}) from 0x${currentMode.toString(16)}", r)
+            log("standard mode: display mode 0x${currentMode.toString(16)} -> 0x${preferredDisplayMode.toString(16)}: ${Viture.describe(r)}")
+        }
+        if (link.nativeGetDof() != dof) report("native_set_dof", link.nativeSetDof(dof))
+        report("native_recenter", link.nativeRecenter())
+        refreshAll()
+    }
+
+    /**
+     * Head tracking, with the two rules the glasses enforce silently otherwise: UltraWide is
+     * Anchor-only (refused, the canvas is the user's explicit choice), and Anchor turns side mode off.
+     */
+    override fun setDof(dof: Int) = runWhenConnected { setDofLocked(dof); refreshAll() }
+
+    /** Worker thread only. Returns false when the request was refused. */
+    private fun setDofLocked(dof: Int): Boolean {
+        if (dof != Viture.DOF_3 && Canvas.of(link.nativeGetDisplayMode()) == Canvas.UltraWide) {
+            log("UltraWide is Anchor-only; switch to the Standard canvas to use Follow or Off")
+            _state.update { it.copy(lastError = "UltraWide is Anchor-only") }
+            return false
+        }
+        if (dof == Viture.DOF_3 && link.nativeGetSideMode() == 1) {
+            log("Anchor has no side mode; turning side mode off")
+            report("native_set_side_mode", link.nativeSetSideMode(0))
+            Thread.sleep(PACE_MS)
+        }
+        report("native_set_dof", link.nativeSetDof(dof))
+        return true
+    }
+
+    /** Worker thread only. */
+    private fun setSideModeLocked(on: Boolean) {
+        if (on && link.nativeGetDof() == Viture.DOF_3) {
+            log("Side mode needs Follow or Off; switching head tracking to Follow")
+            report("native_set_dof", link.nativeSetDof(Viture.DOF_SMOOTH_FOLLOW))
+            Thread.sleep(PACE_MS)
+        }
+        report("native_set_side_mode", link.nativeSetSideMode(if (on) 1 else 0))
+    }
+
+    /** Several values applied in one go (presets). -1 leaves a value alone. */
+    data class Batch(
+        val dof: Int = -1, val sideMode: Int = -1, val brightness: Int = -1, val film: Int = -1,
+        val size: Int = -1, val distance: Int = -1, val volume: Int = -1,
+    )
+
+    /**
+     * Applies a [Batch]: head tracking first (side mode depends on it), a short settle, then the
+     * remaining values with a pause between commands, then one verify-and-retry pass. Single
+     * commands were verified reliable on the Beast (docs/SDK-VERIFICATION.md); the pacing and the
+     * read-back are insurance against the firmware swallowing part of a burst.
+     */
+    override fun applyBatch(b: Batch) = runWhenConnected {
+        var s = readAllLocked(_state.value)
+        if (b.dof >= 0 && b.dof != s.dof) {
+            if (setDofLocked(b.dof)) {
+                Thread.sleep(DOF_SETTLE_MS)
+                s = readAllLocked(s)
+            }
+        }
+        if (b.sideMode >= 0 && b.sideMode != s.sideMode) {
+            setSideModeLocked(b.sideMode == 1)
+            Thread.sleep(PACE_MS)
+            s = readAllLocked(s)
+        }
+        for (pass in 0 until 2) {
+            var sent = 0
+            fun pace() { if (sent > 0) Thread.sleep(PACE_MS); sent++ }
+            if (b.brightness >= 0 && b.brightness != s.brightness) { pace(); report("set_brightness", link.setBrightness(b.brightness)) }
+            if (b.film >= 0 && b.film != s.film) { pace(); report("set_film", link.setFilm(b.film.coerceIn(0, Viture.BEAST_FILM_STEPS) / Viture.BEAST_FILM_STEPS.toFloat())) }
+            if (b.size >= 0 && b.size != s.displaySize) { pace(); report("native_set_display_size", link.nativeSetDisplaySize(b.size)) }
+            if (b.distance >= 1 && b.distance != s.displayDistance) { pace(); report("native_set_display_distance", link.nativeSetDisplayDistance(b.distance)) }
+            if (b.volume >= 0 && b.volume != s.volume) { pace(); report("set_volume", link.setVolume(b.volume)) }
+            if (sent == 0) break
+            Thread.sleep(VERIFY_MS)
+            s = readAllLocked(s)
+            if (pass == 1) log("preset: values still differed after the retry pass (brightness=${s.brightness} size=${s.displaySize} distance=${s.displayDistance})")
+        }
+        _state.value = s
+    }
+    override fun recenter() = runWhenConnected { report("native_recenter", link.nativeRecenter()) }
+    override fun setBrightness(level: Int) = runWhenConnected { report("set_brightness", link.setBrightness(level)); refreshAll() }
+    override fun setVolume(level: Int) = runWhenConnected { report("set_volume", link.setVolume(level)); refreshAll() }
+    override fun setFilmSteps(steps: Int) = runWhenConnected {
+        report("set_film", link.setFilm(steps.coerceIn(0, Viture.BEAST_FILM_STEPS) / Viture.BEAST_FILM_STEPS.toFloat())); refreshAll()
+    }
+    override fun setDisplaySize(size: Int) = runWhenConnected { report("native_set_display_size", link.nativeSetDisplaySize(size)); refreshAll() }
+    override fun setDisplayDistance(d: Int) = runWhenConnected { report("native_set_display_distance", link.nativeSetDisplayDistance(d)); refreshAll() }
+    /** Side mode needs Follow or Off; turning it on in Anchor switches to Follow first. */
+    override fun setSideMode(on: Boolean) = runWhenConnected { setSideModeLocked(on); refreshAll() }
+
+    /** Pixel on-time percentage (0..100). Device support unverified on the Beast; result goes to the log. */
+    fun setDutyCycle(duty: Int) = runWhenConnected {
+        val r = link.setDutyCycle(duty.coerceIn(0, 100))
+        log("set_duty_cycle($duty): ${Viture.describe(r)}; read back ${describeDuty(link.getDutyCycle())}")
+        report("set_duty_cycle", r)
+    }
+
+    private fun describeDuty(v: Int) = if (v >= 0) "$v%" else Viture.describe(v)
+
+    // ---- diagnostics -----------------------------------------------------------
+
+    /** One log line with everything the firmware will tell us. */
+    fun logInfo() = runWhenConnected {
+        val s = readAllLocked(_state.value)
+        _state.value = s
+        val pid = s.device?.productId ?: -1
+        val wear = link.getWearStatus()
+        val duty = link.getDutyCycle()
+        val imu = (Viture.IMU_60HZ..Viture.IMU_1000HZ).joinToString("/") { f ->
+            val raw = link.supportsImuFrequency(pid, Viture.IMU_MODE_RAW, f)
+            val pose = link.supportsImuFrequency(pid, Viture.IMU_MODE_POSE, f)
+            "${Viture.imuHz(f)}:${if (raw) "r" else "-"}${if (pose) "p" else "-"}"
+        }
+        log(
+            "Glasses info: ${s.marketName} pid=0x${pid.toString(16)} fw=${s.firmware} sdk=${s.sdkVersion} type=${Viture.deviceTypeName(s.deviceType)} " +
+                "sn=${s.snHash.take(12).ifEmpty { "n/a" }} nativeMode=${s.nativeMode} display=${Viture.nativeDisplayModeName(s.displayMode)} " +
+                "dof=${s.dof} size=${s.displaySize} distance=${s.displayDistance} side=${s.sideMode} brightness=${s.brightness} volume=${s.volume} " +
+                "film=${s.film} wear=${if (wear >= 0) wear else Viture.describe(wear)} duty=${describeDuty(duty)} imuSupport[Hz:raw/pose]=$imu"
+        )
+    }
+
+    /**
+     * Tries one native display mode and logs whether the firmware took it. An accepted mode
+     * re-plugs the display (the session restarts); it is reverted after [holdMs] unless
+     * [keepProbedMode] is called. A rejected mode returns immediately with no re-plug.
+     */
+    fun tryDisplayMode(code: Int, holdMs: Long = 10_000) = runWhenConnected {
+        if (link.nativeGetMode() != Viture.MODE_NATIVE) { log("probe: glasses not in native mode"); return@runWhenConnected }
+        worker.removeCallbacks(probeRevert)
+        probing = true
+        awaitModeSettled()
+        val before = link.nativeGetDisplayMode()
+        val rc = sendDisplayMode(code)
+        if (rc != Viture.SUCCESS) modeSentAt = 0L // refused: nothing is switching
+        // The firmware applies the mode asynchronously (DisplayPort retrain): poll the read-back.
+        var back = before
+        var waitedMs = 0L
+        if (rc == Viture.SUCCESS) {
+            while (waitedMs < PROBE_READBACK_MS) {
+                Thread.sleep(500); waitedMs += 500
+                back = link.nativeGetDisplayMode()
+                if (back == code) break
+            }
+        }
+        val accepted = rc == Viture.SUCCESS && back == code
+        log("probe ${Viture.nativeDisplayModeName(code)} (0x${code.toString(16)}): set=${Viture.describe(rc)} readback=${Viture.nativeDisplayModeName(back)} after ${waitedMs} ms, was=${Viture.nativeDisplayModeName(before)} -> ${if (accepted) "ACCEPTED" else "rejected"}")
+        onProbeResult?.invoke(code, accepted)
+        refreshAll()
+        if (accepted && code != preferredDisplayMode) {
+            log("probe: reverting to ${Viture.nativeDisplayModeName(preferredDisplayMode)} in ${holdMs / 1000}s; 'Keep current' cancels")
+            worker.postDelayed(probeRevert, holdMs)
+        } else {
+            // A late apply would otherwise leave the glasses in the probed mode: put the preferred one back.
+            if (rc == Viture.SUCCESS && back != preferredDisplayMode) sendDisplayMode(preferredDisplayMode)
+            probing = false
+        }
+    }
+
+    private val probeRevert = Runnable {
+        if (_state.value.phase == Phase.Connected) {
+            val r = sendDisplayMode(preferredDisplayMode)
+            log("probe: reverted to ${Viture.nativeDisplayModeName(preferredDisplayMode)}: ${Viture.describe(r)}")
+        }
+        probing = false
+        refreshAll()
+        scheduleIdleRelease()
+    }
+
+    /** Keeps the probed mode for the rest of this process; the persisted setting is not changed. */
+    fun keepProbedMode() = runWhenConnected {
+        worker.removeCallbacks(probeRevert)
+        if (!probing) { log("probe: nothing to keep"); return@runWhenConnected }
+        val current = link.nativeGetDisplayMode()
+        preferredDisplayMode = current
+        probing = false
+        log("probe: keeping ${Viture.nativeDisplayModeName(current)} until the app restarts")
+        onPreferredDisplayModeChanged?.invoke(current)
+    }
+
+    /**
+     * Opens an IMU stream for [durationMs], counts samples, closes it, and logs the result.
+     * Blocks the worker for the duration; other glasses commands queue behind it.
+     */
+    fun imuTest(mode: Int, freq: Int = Viture.IMU_60HZ, durationMs: Long = 5_000) = runWhenConnected { imuTestLocked(mode, freq, durationMs) }
+
+    /** Worker thread only. */
+    private fun imuTestLocked(mode: Int, freq: Int, durationMs: Long) {
+        val pose = mode == Viture.IMU_MODE_POSE
+        val label = "IMU ${if (pose) "pose" else "raw"} @${Viture.imuHz(freq)} Hz (nativeMode=${link.nativeGetMode()})"
+        if (imuOpenMode >= 0) closeImuLocked()
+        val pid = _state.value.device?.productId ?: -1
+        val supported = link.supportsImuFrequency(pid, mode, freq)
+        val count = AtomicInteger(0)
+        var first = ""
+        var last = ""
+        fun fmt(d: FloatArray) = d.joinToString(" ") { "%.2f".format(it) }
+        if (pose) link.poseListener = { d, ts ->
+            val n = count.incrementAndGet()
+            val line = "[${fmt(d)}] ts=$ts"
+            if (n == 1) first = line
+            last = line
+        } else link.rawListener = { d, ts, vs ->
+            val n = count.incrementAndGet()
+            val line = "[${fmt(d)}] ts=$ts vsync=$vs"
+            if (n == 1) first = line
+            last = line
+        }
+        val open = if (pose) link.openPoseStream(freq) else link.openRawStream(freq)
+        imuOpenMode = mode
+        if (open == Viture.SUCCESS) Thread.sleep(durationMs)
+        val close = closeImuLocked()
+        log("$label: supported=$supported open=${Viture.describe(open)} close=${Viture.describe(close)} samples=${count.get()} in ${durationMs} ms")
+        if (count.get() > 0) { log("  first $first"); log("  last  $last") }
+    }
+
+    /**
+     * The official demo streams host pose only in bypass mode. This drops to bypass, runs a raw and
+     * a pose test, then restores the standard mode. Leaving native mode may re-plug the display.
+     */
+    fun imuTestInBypass(freq: Int = Viture.IMU_60HZ, durationMs: Long = 5_000) = runWhenConnected {
+        val r = link.nativeSetMode(Viture.MODE_BYPASS)
+        log("bypass test: native_set_mode(bypass): ${Viture.describe(r)}")
+        if (r == Viture.SUCCESS) {
+            Thread.sleep(2_000)
+            imuTestLocked(Viture.IMU_MODE_RAW, freq, durationMs)
+            imuTestLocked(Viture.IMU_MODE_POSE, freq, durationMs)
+        }
+        log("bypass test: restoring standard mode")
+        applyStandardModeLocked(Viture.DOF_3)
+    }
+
+    private fun report(what: String, code: Int) {
+        if (code != Viture.SUCCESS) {
+            log("$what: ${Viture.describe(code)}")
+            _state.update { it.copy(lastError = "$what: ${Viture.describe(code)}") }
+        }
+    }
+
+    private fun filmToSteps(voltage: Float): Int =
+        if (voltage < 0f) -1 else (voltage * Viture.BEAST_FILM_STEPS + 0.5f).toInt()
+
+    private fun onDeviceState(id: Int, value: Int) {
+        log("glasses callback id=$id value=$value")
+        _state.update {
+            when (id) {
+                Viture.CB_BRIGHTNESS -> it.copy(brightness = value)
+                Viture.CB_VOLUME -> it.copy(volume = value)
+                // Raw payload units are unverified (steps or voltage); the log line above shows them.
+                Viture.CB_FILM -> it.copy(film = value)
+                Viture.CB_NATIVE_DOF -> it.copy(dof = value)
+                Viture.CB_WEAR_STATUS -> it.copy(wearStatus = value)
+                else -> it
+            }
+        }
+        // The display-mode payload namespace is ambiguous (bypass vs native codes); read back instead.
+        if (id == Viture.CB_DISPLAY_MODE) refreshAll()
+    }
+
+    companion object {
+        private const val ACTION_USB_PERMISSION = "dev.nargarnd.xrbuddy.USB_PERMISSION"
+        private const val IDLE_RELEASE_MS = 15_000L
+        private const val PROBE_READBACK_MS = 4_000L
+        /**
+         * How long the glasses need for a display-mode switch before the next command is safe and the
+         * mode read back is true (the display-mode callback arrives 2.6-2.8 s after the command).
+         */
+        private const val MODE_SETTLE_MS = 3_000L
+        /** How long a canvas asked for with [setCanvas] is trusted while its command has not gone out. */
+        private const val CANVAS_ASKED_MS = 10_000L
+        /** Gap between commands of a batch. */
+        private const val PACE_MS = 150L
+        /** A head-tracking switch takes a moment on the glasses before other values are safe to send. */
+        private const val DOF_SETTLE_MS = 600L
+        /** Before reading back a batch. */
+        private const val VERIFY_MS = 800L
+    }
+}

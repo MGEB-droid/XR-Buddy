@@ -1,0 +1,342 @@
+package dev.nargarnd.xrbuddy.ui
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.nargarnd.xrbuddy.XrBuddyApp
+import dev.nargarnd.xrbuddy.media.HdrTransfer
+import dev.nargarnd.xrbuddy.media.SbsSession
+import dev.nargarnd.xrbuddy.media.StereoFrame
+import dev.nargarnd.xrbuddy.media.EyeLayout
+import dev.nargarnd.xrbuddy.session.SessionManager
+import dev.nargarnd.xrbuddy.ui.theme.Divider
+import dev.nargarnd.xrbuddy.ui.theme.IconSquare
+import dev.nargarnd.xrbuddy.ui.theme.Pill
+import dev.nargarnd.xrbuddy.ui.theme.PrimaryButton
+import dev.nargarnd.xrbuddy.ui.theme.QuietButton
+import dev.nargarnd.xrbuddy.ui.theme.SectionLabel
+import dev.nargarnd.xrbuddy.ui.theme.Segmented
+import dev.nargarnd.xrbuddy.ui.theme.SegmentedGrid
+import dev.nargarnd.xrbuddy.ui.theme.SubScreenHeader
+import dev.nargarnd.xrbuddy.ui.theme.ToggleRow
+import dev.nargarnd.xrbuddy.ui.theme.Xr
+import dev.nargarnd.xrbuddy.ui.theme.XrCard
+
+/** Phone-side remote for SBS video on the glasses: a compact player card and the picture settings. */
+@Composable
+internal fun SbsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val app = XrBuddyApp.from(context)
+    val sbs = app.sbs
+    val state by sbs.state.collectAsStateWithLifecycle()
+    val lastUri by sbs.lastUri.collectAsStateWithLifecycle()
+    val lastTitle by sbs.lastTitle.collectAsStateWithLifecycle()
+    val recent by sbs.recent.collectAsStateWithLifecycle()
+    val format by sbs.format.collectAsStateWithLifecycle()
+    val autoRevert by sbs.autoRevert.collectAsStateWithLifecycle()
+    val zoom by sbs.zoom.collectAsStateWithLifecycle()
+    val strength by sbs.strength.collectAsStateWithLifecycle()
+    val session by app.session.state.collectAsStateWithLifecycle()
+    val sessionActive = session is SessionManager.State.Active
+    var sheet by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { sbs.choose(it) } }
+    val browse = { picker.launch(arrayOf("video/*")) }
+    // With nothing to pick from, the change-video button goes straight to the file picker.
+    val change = { if (recent.isEmpty()) browse() else sheet = true }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        SubScreenHeader("SBS video", onBack)
+
+        XrCard(raised = true, radius = 24.dp, padding = 18.dp) {
+            val playing = state as? SbsSession.State.Playing
+            val current = recent.firstOrNull { it.uri == lastUri }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Thumbnail(lastUri, sbs, width = 96.dp)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        playing?.title ?: lastTitle.ifEmpty { "No video chosen" },
+                        color = Xr.Text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        when (val s = state) {
+                            is SbsSession.State.Playing -> listOfNotNull(
+                                if (s.paused) "Paused" else "Playing",
+                                s.frame?.let(::layoutName),
+                                s.frame?.hdr?.takeIf { it != HdrTransfer.None }?.let { "${it.label} → SDR" },
+                            ).joinToString(" · ")
+                            is SbsSession.State.Preparing -> s.step.replaceFirstChar { it.uppercase() } + "…"
+                            SbsSession.State.Restoring -> "Restoring the canvas…"
+                            SbsSession.State.Idle -> when {
+                                lastUri == null -> "Pick a file to play on the glasses"
+                                current?.resumeAtMs?.let { it > 0 } == true -> "Resumes at ${clock(current.resumeAtMs)}"
+                                current?.durationMs?.let { it > 0 } == true -> clock(current.durationMs)
+                                else -> "Ready"
+                            }
+                        },
+                        color = Xr.TextDim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                IconSquare(Icons.Filled.SwapHoriz, "Change video", size = 44.dp, tint = Xr.Accent, background = Xr.AccentSoft) { change() }
+            }
+
+            when (val s = state) {
+                SbsSession.State.Idle -> {
+                    Spacer(Modifier.height(14.dp))
+                    if (lastUri == null) {
+                        PrimaryButton("Choose a video", Icons.Filled.FolderOpen) { change() }
+                    } else {
+                        PrimaryButton("Play on the glasses", Icons.Filled.PlayArrow, enabled = sessionActive) { sbs.start() }
+                        if (!sessionActive) Text("Start a session first.", color = Xr.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+                is SbsSession.State.Preparing -> {
+                    Spacer(Modifier.height(8.dp))
+                    QuietButton("Cancel", Modifier.fillMaxWidth()) { sbs.stop() }
+                }
+                is SbsSession.State.Playing -> {
+                    Spacer(Modifier.height(6.dp))
+                    SeekBar(s.positionMs, s.durationMs) { sbs.seekTo(it) }
+                    Row(Modifier.fillMaxWidth()) {
+                        Text(clock(s.positionMs), color = Xr.TextDim, fontSize = 12.sp, fontFamily = Xr.Mono)
+                        Spacer(Modifier.weight(1f))
+                        Text("−" + clock((s.durationMs - s.positionMs).coerceAtLeast(0)), color = Xr.TextDim, fontSize = 12.sp, fontFamily = Xr.Mono)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("−10 s", modifier = Modifier.weight(1f)) { sbs.seekBy(-10_000) }
+                        Pill(if (s.paused) "Play" else "Pause", selected = true, modifier = Modifier.weight(1f)) { sbs.togglePause() }
+                        Pill("+10 s", modifier = Modifier.weight(1f)) { sbs.seekBy(10_000) }
+                        Pill("Stop", modifier = Modifier.weight(1f)) { sbs.stop() }
+                    }
+                    Text("Tap on the glasses pauses too; Back on the trackpad stops.", color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+                }
+                SbsSession.State.Restoring -> Unit
+            }
+        }
+
+        XrCard {
+            SectionLabel("Format")
+            Spacer(Modifier.height(10.dp))
+            SegmentedGrid(SbsSession.Format.entries.map { it.ordinal to it.label }, selected = format.ordinal, columns = 3) { i -> sbs.setFormat(SbsSession.Format.entries[i]) }
+            val playing = state as? SbsSession.State.Playing
+            Text(
+                when (format) {
+                    SbsSession.Format.Auto -> "Side by side, told apart by shape: 32:9 and wider plays as full SBS, anything else as half SBS. Pick T-B or 2D yourself." +
+                        (playing?.takeIf { it.videoWidth > 0 }?.let { " This one: ${it.videoWidth} × ${it.videoHeight} → ${if (it.videoWidth.toFloat() / it.videoHeight >= 3f) "full" else "half"} SBS." } ?: "")
+                    SbsSession.Format.Full -> "Full SBS: two full-width views side by side (3840 × 1080 or similar). Shown as is."
+                    SbsSession.Format.Half -> "Half SBS: both views squeezed into a normal frame. Each half is stretched back to its true width."
+                    SbsSession.Format.TopBottom -> "Top-bottom: the top view goes to the left eye. Squeezed (half) and full files are told apart by shape."
+                    SbsSession.Format.Mono -> "A normal 2D film: the same picture in both eyes, like a big flat screen."
+                    SbsSession.Format.Immersive -> "A normal 2D film turned into 3D: a depth model estimates how far everything is and each eye gets its own view."
+                },
+                color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp, bottom = 6.dp),
+            )
+            // Glasses the app can't put in 3D themselves: say how, rather than show a squashed pair.
+            val caps by app.glasses.capabilities.collectAsStateWithLifecycle()
+            val glassesDisplay by app.displays.display.collectAsStateWithLifecycle()
+            val sbsReason = remember(caps, glassesDisplay) { app.session.unavailableReason(SessionManager.DisplayMode.Desktop3D) }
+            if (format != SbsSession.Format.Mono && sbsReason != null) {
+                Text("$sbsReason to see it in 3D.", color = Xr.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 6.dp))
+            }
+            // AI 3D on a phone that can only run the depth model slowly: say so (it still plays).
+            val depthSlow = remember(format) { dev.nargarnd.xrbuddy.media.depth.DepthPerf.tooSlow(dev.nargarnd.xrbuddy.media.depth.DepthEngine.Profile.Video) }
+            if (format == SbsSession.Format.Immersive && depthSlow != null) {
+                Text("$depthSlow: the 3D will lag behind the picture.", color = Xr.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 6.dp))
+            }
+            if (format == SbsSession.Format.Immersive) {
+                Segmented(SbsSession.Strength.entries.map { it.ordinal to it.label }, selected = strength.ordinal) { i -> app.setDepthStrength(SbsSession.Strength.entries[i]) }
+                Spacer(Modifier.height(8.dp))
+            }
+            Divider()
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Zoom", color = Xr.Text, fontSize = 15.sp)
+                    Text("Crops into the picture; 1.0× shows all of it", color = Xr.TextDim, fontSize = 12.sp)
+                }
+                Pill("−") { sbs.setZoom(zoom - 0.1f) }
+                Text("%.1f×".format(zoom), color = Xr.Text, fontSize = 14.sp, fontFamily = Xr.Mono, modifier = Modifier.padding(horizontal = 10.dp))
+                Pill("+") { sbs.setZoom(zoom + 0.1f) }
+            }
+            Divider()
+            ToggleRow("Back to the Standard canvas when it ends", autoRevert, caption = "Off keeps the glasses in 3D SBS; the notification has a Standard canvas action") { sbs.setAutoRevert(it) }
+        }
+
+        Text(
+            "Playing switches the glasses to the 3D SBS canvas (the display blinks, the session restarts) and switches back when done. The trackpad cursor shows in one eye only while in SBS.",
+            color = Xr.TextDim, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+
+    if (sheet) {
+        ChangeVideoSheet(
+            sbs = sbs, recent = recent, current = (state as? SbsSession.State.Playing)?.let { lastUri } ?: lastUri,
+            playing = state is SbsSession.State.Playing || state is SbsSession.State.Preparing,
+            onPick = { sbs.choose(it); sheet = false },
+            onBrowse = { sheet = false; browse() },
+            onDismiss = { sheet = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChangeVideoSheet(
+    sbs: SbsSession,
+    recent: List<SbsSession.Recent>,
+    current: Uri?,
+    playing: Boolean,
+    onPick: (Uri) -> Unit,
+    onBrowse: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    LaunchedEffect(Unit) { sbs.refreshRecent() }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Xr.Surface) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).navigationBarsPadding().padding(bottom = 16.dp)) {
+            Text(if (playing) "Change video" else "Choose a video", color = Xr.Text, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+            if (playing) Text("The new one replaces the film that plays; the glasses stay in 3D SBS.", color = Xr.TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+            Spacer(Modifier.height(12.dp))
+            recent.forEach { r ->
+                val isCurrent = r.uri == current
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                        .background(if (isCurrent) Xr.AccentSoft else Color.Transparent)
+                        .clickable { onPick(r.uri) }.padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Thumbnail(r.uri, sbs, width = 84.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(r.title, color = if (isCurrent) Xr.Accent else Xr.Text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            listOfNotNull(
+                                r.durationMs.takeIf { it > 0 }?.let(::clock),
+                                when {
+                                    isCurrent && playing -> "playing"
+                                    r.watched -> "watched"
+                                    r.resumeAtMs > 0 -> "resume at ${clock(r.resumeAtMs)}"
+                                    else -> null
+                                },
+                            ).joinToString(" · "),
+                            color = Xr.TextDim, fontSize = 12.sp,
+                        )
+                        if (r.durationMs > 0 && r.positionMs > 0) {
+                            Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(Xr.Line)) {
+                                Box(Modifier.fillMaxHeight().fillMaxWidth((r.positionMs.toFloat() / r.durationMs).coerceIn(0f, 1f)).background(Xr.Accent))
+                            }
+                        }
+                    }
+                    if (!isCurrent || !playing) {
+                        Box(Modifier.size(40.dp).clip(RoundedCornerShape(12.dp)).clickable { sbs.forget(r.uri) }, contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Close, "Remove from the list", Modifier.size(18.dp), tint = Xr.TextDim)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Pill("Browse files…", dashed = true, modifier = Modifier.fillMaxWidth()) { onBrowse() }
+        }
+    }
+}
+
+/** A 16:9 frame of [uri], or a film icon while it loads or when it can't be read. */
+@Composable
+private fun Thumbnail(uri: Uri?, sbs: SbsSession, width: Dp) {
+    val bmp by produceState<Bitmap?>(null, uri) { value = uri?.let { sbs.thumbnail(it) } }
+    Box(
+        Modifier.width(width).aspectRatio(16f / 9f).clip(RoundedCornerShape(10.dp)).background(Xr.Line),
+        contentAlignment = Alignment.Center,
+    ) {
+        val b = bmp
+        if (b != null) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Icon(Icons.Filled.Movie, null, Modifier.size(22.dp), tint = Xr.TextFaint)
+    }
+}
+
+/** Position slider: follows playback, seeks once on release. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit) {
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val max = durationMs.coerceAtLeast(1).toFloat()
+    Slider(
+        value = dragging ?: positionMs.toFloat().coerceIn(0f, max),
+        onValueChange = { dragging = it },
+        onValueChangeFinished = { dragging?.let { onSeek(it.toLong()) }; dragging = null },
+        valueRange = 0f..max,
+        enabled = durationMs > 0,
+        thumb = { Box(Modifier.size(16.dp).background(Xr.Accent, RoundedCornerShape(50))) },
+        track = { st ->
+            SliderDefaults.Track(
+                sliderState = st, modifier = Modifier.height(4.dp), thumbTrackGapSize = 0.dp, drawStopIndicator = null,
+                colors = SliderDefaults.colors(activeTrackColor = Xr.Accent, inactiveTrackColor = Xr.Border, disabledInactiveTrackColor = Xr.Line),
+            )
+        },
+    )
+}
+
+private fun layoutName(f: StereoFrame): String = when (f.layout) {
+    EyeLayout.SideBySide -> "side by side"
+    EyeLayout.TopBottom -> "top-bottom"
+    EyeLayout.Mono -> if (f.immersive > 0f) "AI 3D" else "2D"
+}
+
+private fun clock(ms: Long): String {
+    val s = ms / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+}
