@@ -165,6 +165,44 @@ class SessionManager(
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<Settings> = _settings
 
+    /**
+     * What Android did with "Letterbox portrait-only apps" on the glasses display and on the work
+     * display, for this Android build and the value asked for ([LetterboxCheck]). A session skips the
+     * commands whose result is known; where Android keeps its own value (Android 17), the setting is
+     * greyed out. A system update or another value checks again.
+     */
+    private val build = android.os.Build.FINGERPRINT
+    private val _letterboxPhysical = MutableStateFlow(LetterboxCheck.decode(prefs.getString(KEY_LETTERBOX_PHYSICAL, null)))
+    private val _letterboxWork = MutableStateFlow(LetterboxCheck.decode(prefs.getString(KEY_LETTERBOX_WORK, null)))
+    val letterboxChecks: Pair<LetterboxCheck?, LetterboxCheck?> get() = _letterboxPhysical.value to _letterboxWork.value
+
+    /** The value Android applies whatever is set, on the display apps run on; null when the setting works there (or nothing is known yet). */
+    val letterboxForced: StateFlow<Boolean?> = combine(_settings, _letterboxPhysical, _letterboxWork) { s, physical, work ->
+        LetterboxCheck.forcedValue(physical, work, appsOnWorkDisplay = !glassesHostApps(), build, s.display.ignoreOrientation)
+    }.stateIn(scope, SharingStarted.Eagerly, null)
+
+    /** Keeps what a session learned; an unreadable value ([outcome] null) changes nothing. */
+    private fun recordLetterbox(work: Boolean, wanted: Boolean, outcome: LetterboxCheck.Outcome?) {
+        outcome ?: return
+        val flow = if (work) _letterboxWork else _letterboxPhysical
+        val check = LetterboxCheck(build, wanted, outcome)
+        if (flow.value == check) return
+        flow.value = check
+        prefs.edit().putString(if (work) KEY_LETTERBOX_WORK else KEY_LETTERBOX_PHYSICAL, check.encode()).apply()
+        log("Letterbox setting ($wanted) on the ${if (work) "work display" else "glasses display"}: " + when (outcome) {
+            LetterboxCheck.Outcome.Default -> "Android applies it by itself"
+            LetterboxCheck.Outcome.Set -> "Android takes it"
+            LetterboxCheck.Outcome.Forced -> "Android keeps its own value; greyed out where apps run there"
+        })
+    }
+
+    /** Diag `letterbox:reset`: forget what Android did, so the next session checks again. */
+    fun resetLetterboxCheck() {
+        _letterboxPhysical.value = null
+        _letterboxWork.value = null
+        prefs.edit().remove(KEY_LETTERBOX_PHYSICAL).remove(KEY_LETTERBOX_WORK).apply()
+    }
+
     /** Native display modes probed from Diagnostics: code -> accepted by this firmware. */
     private val _probedModes = MutableStateFlow(loadProbedModes())
     val probedModes: StateFlow<Map<Int, Boolean>> = _probedModes
@@ -671,10 +709,10 @@ class SessionManager(
      * Android 17+: the glasses display can't host apps, so every session runs on a virtual display
      * of the glasses' size shown by an overlay window (Desktop3D.Look.Plain).
      */
-    private fun lookFor(info: GlassesDisplayMonitor.Info): Desktop3D.Look? = when {
+    private fun lookFor(info: GlassesDisplayMonitor.Info, hostApps: Boolean = glassesHostApps()): Desktop3D.Look? = when {
         _settings.value.desktop3d && info.width >= 3840 -> Desktop3D.Look.Stereo(_settings.value.desktopStrength, _settings.value.desktopGame)
         _settings.value.hud && info.width < 3840 -> Desktop3D.Look.Hud(hudStyle())
-        !glassesHostApps() -> Desktop3D.Look.Plain
+        !hostApps -> Desktop3D.Look.Plain
         else -> null
     }
 
@@ -1138,8 +1176,22 @@ class SessionManager(
         }
         try {
             _state.value = State.Starting(info.displayId, "configuring display")
+            val hostApps = glassesHostApps()
+            val displayPrefs = _settings.value.display
+            val wanted = displayPrefs.ignoreOrientation
             withContext(Dispatchers.IO) {
-                displayConfig.apply(service, info.displayId, info.uniqueId, _settings.value.display)
+                if (hostApps) {
+                    val known = LetterboxCheck.cached(_letterboxPhysical.value, build, wanted)
+                    val outcome = displayConfig.apply(service, info.displayId, info.uniqueId, displayPrefs, known)
+                    withContext(Dispatchers.Main) { recordLetterbox(work = false, wanted, outcome) }
+                } else {
+                    // Apps can't run on the glasses display (Android 17 mirroring): its density and
+                    // letterbox setting reach nothing there, as the overlay, camera and cursor windows
+                    // are sized in pixels. They go to the work display instead. A journal left by a
+                    // session that did configure it is still put back (nothing to do otherwise).
+                    displayConfig.restore(service)
+                    log("Display ${info.displayId} hosts no apps; its density and letterbox setting are left as they are")
+                }
             }
             if (_settings.value.applyGlassesMode) {
                 _state.value = State.Starting(info.displayId, "configuring glasses")
@@ -1147,14 +1199,24 @@ class SessionManager(
                 connectGlassesWithRetry()
             }
             var work = info.displayId
-            val overlayOnly = !glassesHostApps()
-            val look = lookFor(info)
+            val overlayOnly = !hostApps
+            val look = lookFor(info, hostApps)
             sessionLook = look
             if (look != null) {
                 val what = lookName(look)
                 _state.value = State.Starting(info.displayId, "starting the $what")
-                desktop.start(info.displayId, look, useOverlay = overlayOnly, plainSize = android.util.Size(info.width, info.height))?.let { work = it }
+                // On a failure apps fall back to the glasses display. Where it can't host them, leaving it
+                // unconfigured is right; with `workdisplay:on` (debug) on a phone where it can, it stays
+                // unconfigured for that session.
+                desktop.start(info.displayId, look, displayPrefs.density, useOverlay = overlayOnly, plainSize = android.util.Size(info.width, info.height))?.let { work = it }
                     ?: log("$what unavailable; starting a normal session")
+            }
+            if (work != info.displayId) {
+                // Apps run on the work display: the letterbox setting goes there too (its density was
+                // set when it was created). No command when Android's answer is known for this build.
+                val known = LetterboxCheck.cached(_letterboxWork.value, build, wanted)
+                val outcome = withContext(Dispatchers.IO) { displayConfig.applyOrientationTo(service, work, wanted, known) }
+                recordLetterbox(work = true, wanted, outcome)
             }
             _state.value = State.Starting(info.displayId, "launching Glasses Home")
             launcher.launchHome(work, service)
@@ -1327,6 +1389,8 @@ class SessionManager(
     val hasPendingRestore: Boolean get() = displayConfig.journal != null
 
     companion object {
+        private const val KEY_LETTERBOX_PHYSICAL = "letterboxPhysical"
+        private const val KEY_LETTERBOX_WORK = "letterboxWork"
         const val HOLD_MS = 700L
         /** Longest the debug build waits for the release to stop its session ([takeGlasses]). */
         const val SIBLING_STOP_MS = 30_000L
