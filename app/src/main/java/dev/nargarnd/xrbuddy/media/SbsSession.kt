@@ -29,7 +29,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,6 +62,10 @@ class SbsSession(private val app: XrBuddyApp) {
 
     private companion object {
         const val MAX_RECENT = 12
+        /** [FilmHold] of the film that runs, while it runs. */
+        const val KEY_HOLD = "filmHold"
+        /** Glasses back with no session: how long a session that starts by itself is given first. */
+        const val NO_SESSION_SETTLE_MS = 3_000L
         const val RESUME_MIN_MS = 5_000L
         const val END_MARGIN_MS = 10_000L
     }
@@ -143,9 +149,108 @@ class SbsSession(private val app: XrBuddyApp) {
      * buttons) the film's switch to 3D SBS would have started a 3D desktop under the player.
      */
     private var restoreDesktopSetting = false
+
     private var launchJob: Job? = null
     private var tickerJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * What a film set aside and is still to be put back ([FilmHold], kept in the preferences): left
+     * by a process that died during the film, or by a film that ended with the glasses unplugged.
+     * Put back through [stop] once a session runs ([recoverWhenActive]). Null when there is none.
+     */
+    private var pendingHold: FilmHold? = null
+    private var recoverJob: Job? = null
+
+    init {
+        // After the fields [stop] uses: the recovery may call it.
+        FilmHold.decode(prefs.getString(KEY_HOLD, null))?.let { held ->
+            log("SBS: the app stopped during a film; putting back what it set aside once a session runs (${describe(held)})")
+            recoverWhenActive(held)
+        }
+        // Glasses unplugged during a film. Android 17 moves the player's task to the phone and leaves
+        // it stopped behind the app, neither resumed nor destroyed, so [onPlayerActivityGone] never
+        // comes: stop here. The display alone goes away for a canvas re-plug, with the glasses on USB.
+        scope.launch {
+            combine(app.displays.display, app.glasses.usbPresent) { d, usb -> d == null && !usb }
+                .distinctUntilChanged()
+                .collect { gone ->
+                    if (gone && (_state.value is State.Playing || _state.value is State.Preparing)) {
+                        log("SBS: the glasses were unplugged during the film; stopping")
+                        stop(revert = false)
+                    }
+                }
+        }
+    }
+
+    private fun describe(h: FilmHold) = listOfNotNull(
+        h.mode?.let { "mode ${it.label}" }, "the 3D desktop setting".takeIf { h.desktopSetting }, h.revertTo?.let { "canvas ${it.label}" },
+    ).joinToString(", ")
+
+    /** Diag `sbs:hold`: what is kept to be put back, if anything. */
+    fun holdReport(): String = FilmHold.decode(prefs.getString(KEY_HOLD, null))?.let { "SBS hold: ${describe(it)}" + if (pendingHold != null) " (waiting for a session)" else "" }
+        ?: "SBS hold: none"
+
+    /**
+     * Puts [held] back through [stop] once a session runs with the glasses on USB and no film is on
+     * its way (a film started first takes the hold over in [begin]).
+     */
+    private fun recoverWhenActive(held: FilmHold) {
+        pendingHold = held
+        recoverJob?.cancel()
+        recoverJob = scope.launch {
+            val canvasJob = launch { canvasWithoutSession(held) }
+            combine(app.session.state, _state, app.glasses.usbPresent) { s, sbs, usb -> s is SessionManager.State.Active && sbs is State.Idle && usb }
+                .first { it }
+            canvasJob.cancel()
+            pendingHold = null
+            restoreMode = held.mode
+            restoreDesktopSetting = held.desktopSetting
+            // The canvas unless the glasses report another one than the film left them in: since then
+            // their buttons or the other XR Buddy build may have moved them. Not reported yet (the link
+            // opens after the session starts) counts as still there.
+            revertTo = held.revertTo?.takeIf { app.glasses.currentCanvas.let { c -> c == null || c == Canvas.Sbs3D } }
+            stop(revert = true)
+        }
+    }
+
+    /**
+     * The glasses are back on USB with no session (re-plugged after a film that ended with them
+     * unplugged, or the app restarted after it died during one): they are still in the film's 3D SBS
+     * canvas, where the phone's mirrored screen shows split in two. Put them back on the canvas they
+     * had before the film, or Standard when the film left a mode (that mode needs a session, and comes
+     * back with it). Checked again on every change until it is done: a session that fails to start, or
+     * glasses unplugged again before their canvas was read, leave the job waiting, not finished.
+     */
+    private suspend fun canvasWithoutSession(held: FilmHold) {
+        // The 3D desktop setting alone: the film left the canvas as it was.
+        if (held.mode == null && held.revertTo == null) return
+        val target = held.revertTo ?: Canvas.Standard
+        fun free() = app.session.state.value.let { it is SessionManager.State.Idle || it is SessionManager.State.Error } &&
+            _state.value is State.Idle && app.glasses.usbPresent.value && app.displays.display.value != null
+        while (true) {
+            combine(app.session.state, _state, app.glasses.usbPresent, app.displays.display, app.glasses.state) { _, _, _, _, g -> free() to Canvas.of(g.displayMode) }
+                .distinctUntilChanged()
+                // Known once the link has read it. With no session the link opens only on demand, and
+                // asks for the USB permission if this build has none: needed to switch the canvas.
+                .onEach { (free, canvas) -> if (free && canvas == null) app.glasses.connect() }
+                .first { (free, canvas) -> free && canvas != null }
+            // A session that starts by itself on the re-plug puts everything back: no switch before it.
+            delay(NO_SESSION_SETTLE_MS)
+            if (!free()) continue
+            if (app.glasses.currentCanvas != Canvas.Sbs3D) return
+            log("SBS: the glasses are back without a session; canvas back to ${target.label} until the session puts the rest back")
+            app.glasses.setCanvas(target)
+            return
+        }
+    }
+
+    private fun saveHold(h: FilmHold?) {
+        prefs.edit().apply { if (h == null || h.isEmpty) remove(KEY_HOLD) else putString(KEY_HOLD, h.encode()) }.apply()
+    }
+
+    /** Keeps what [begin] set aside, so that a process that dies during the film puts it back on its next start. */
+    private fun keepHold() = saveHold(FilmHold(restoreMode, restoreDesktopSetting, revertTo))
 
     fun setFormat(f: Format) { _format.value = f; prefs.edit().putString("format", f.name).apply(); updateDepth(); publishPlaying() }
     fun setStrength(s: Strength) { _strength.value = s; prefs.edit().putString("strength", s.name).apply(); publishPlaying() }
@@ -349,6 +454,16 @@ class SbsSession(private val app: XrBuddyApp) {
             app.session.updateSettings { it.copy(desktop3d = false) }
         }
         revertTo = if (now != Canvas.Sbs3D && !leaveDesktop) now else null
+        // A film started before an earlier one's hold came back (the app had died during it): the
+        // earlier hold is what the user had before either film, so it is what this film puts back.
+        pendingHold?.let { held ->
+            recoverJob?.cancel()
+            pendingHold = null
+            held.mode?.let { restoreMode = it }
+            restoreDesktopSetting = restoreDesktopSetting || held.desktopSetting
+            held.revertTo?.let { revertTo = it }
+        }
+        keepHold()
         if (leaveDesktop) {
             _state.value = State.Preparing("leaving the ${restoreMode?.label} for the film")
         } else if (now != Canvas.Sbs3D) {
@@ -512,6 +627,24 @@ class SbsSession(private val app: XrBuddyApp) {
         restoreMode = null
         val desktopSetting = restoreDesktopSetting
         restoreDesktopSetting = false
+        when {
+            // An earlier hold is still waiting for a session (no film took it over): it stays stored.
+            pendingHold != null -> {}
+            // Glasses unplugged (or the display gone with them): the mode and the canvas can't come
+            // back now. Everything stays stored and comes back with the next session.
+            _autoRevert.value && (mode != null || target != null) && !(revert && app.glasses.usbPresent.value) -> {
+                val held = FilmHold(mode, desktopSetting, target)
+                saveHold(held)
+                log("SBS: the glasses are gone; ${describe(held)} come back with the next session")
+                recoverWhenActive(held)
+                _state.value = State.Idle
+                return
+            }
+            // The mode and the canvas are put back now. The 3D desktop setting may only come back
+            // after a re-plug: it stays stored until it is back (cleared in [settingBack]).
+            desktopSetting -> saveHold(FilmHold(null, desktopSetting = true, revertTo = null))
+            else -> saveHold(null)
+        }
         if (revert && mode != null && _autoRevert.value && app.glasses.usbPresent.value) {
             _state.value = State.Restoring
             log("SBS: done; back to ${mode.label}")
@@ -561,9 +694,15 @@ class SbsSession(private val app: XrBuddyApp) {
         if (back != null) {
             log("SBS: 3D desktop setting back on")
             restoreDesktopFlag()
+            settingBack()
         } else {
             restoreDesktopSettingNow()
         }
+    }
+
+    /** The 3D desktop setting is back (or another mode stands): the stored hold has done its work. */
+    private fun settingBack() {
+        if (pendingHold == null) saveHold(null)
     }
 
     /**
@@ -572,6 +711,7 @@ class SbsSession(private val app: XrBuddyApp) {
      */
     private fun restoreDesktopSettingNow(): Boolean {
         val s = app.session.settings.value
+        settingBack()
         if (s.hud || s.desktop3d) return false // another mode was picked during the film: it stands
         val inSbs = (app.glasses.currentCanvas ?: s.canvas) == Canvas.Sbs3D
         log("SBS: 3D desktop setting back on")
