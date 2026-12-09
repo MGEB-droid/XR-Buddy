@@ -80,6 +80,8 @@ class DiagReceiver : BroadcastReceiver() {
                     "pause" -> app.sbs.togglePause()
                     "seek" -> app.sbs.seekBy(value?.toLongOrNull() ?: 10_000)
                     "stop" -> app.sbs.stop()
+                    // The shaping of the depth (curve, black bars) of the AI 3D running: a film's, or the 3D desktop's.
+                    "depth" -> app.log.log((app.sbs.depth.value ?: app.session.desktop.depth.value)?.shapingReport() ?: "Depth shaping: no AI 3D running")
                     // What a film set aside and is kept to be put back (after a crash, or an unplug during a film).
                     "hold" -> app.log.log(app.sbs.holdReport())
                     "format" -> SbsSession.Format.entries.firstOrNull { it.name.equals(value, true) }?.let { app.sbs.setFormat(it) }

@@ -212,6 +212,9 @@ class DepthEngine private constructor(
     /** [rgba] copied out in one go: indexing a ByteBuffer per byte is several times slower. */
     private lateinit var pixels: ByteArray
     private var prevThumb: FloatArray? = null
+    /** The picture inside black bars, from the last [sceneCut]: left, top, right, bottom in input pixels; null = no bars. */
+    @Volatile private var content: IntArray? = null
+    private var blackBars: BlackBars? = null
 
     private var runs = 0
     private var inferMs = 0L
@@ -479,7 +482,8 @@ class DepthEngine private constructor(
         }
 
         val w = inputWidth; val h = inputHeight
-        if (DepthDebug.overlap && normHandler.post { publish(raw, w, h, cut, frameTime, report = true) }) {
+        val box = content
+        if (DepthDebug.overlap && normHandler.post { publish(raw, w, h, cut, frameTime, report = true, box) }) {
             // The input and the model are free again: the next frame can go in while this one is
             // normalised on the other thread (the normaliser keeps its order there).
             busy.set(false)
@@ -488,18 +492,21 @@ class DepthEngine private constructor(
         }
         // Without overlap, as before, but still on the norm thread: the normaliser is never shared.
         val done = CountDownLatch(1)
-        if (normHandler.post { try { publish(raw, w, h, cut, frameTime, report = false) } finally { done.countDown() } }) done.await()
+        if (normHandler.post { try { publish(raw, w, h, cut, frameTime, report = false, box) } finally { done.countDown() } }) done.await()
         return PUBLISHED
     }
 
-    /** [normThread]: normalises [raw] into a pooled buffer and publishes it; with [report], tells [onResult]. */
-    private fun publish(raw: FloatArray, w: Int, h: Int, cut: Boolean, frameTime: Long, report: Boolean) {
+    /**
+     * [normThread]: normalises [raw] into a pooled buffer and publishes it; with [report], tells
+     * [onResult]. [box]: the picture inside black bars ([content]), or null.
+     */
+    private fun publish(raw: FloatArray, w: Int, h: Int, cut: Boolean, frameTime: Long, report: Boolean, box: IntArray?) {
         val t = SystemClock.elapsedRealtimeNanos()
         // Caught here: this thread has no runCatching around it, and a throw would end the app.
         val out = try {
             if (invert) for (i in raw.indices) raw[i] = -raw[i]
             (freeMaps.poll() ?: ByteBuffer.allocateDirect(w * h).order(ByteOrder.nativeOrder()))
-                .also { normalizer.process(raw, w, h, it, reset = cut) }
+                .also { normalizer.process(raw, w, h, it, reset = cut, content = box) }
         } catch (e: RuntimeException) {
             log("Depth: normalisation failed: ${e.message}"); return
         } catch (e: OutOfMemoryError) {
@@ -516,25 +523,40 @@ class DepthEngine private constructor(
      * Compares the luma histogram of a coarse sample of the frame with the previous one; a large
      * change resets the normalizer. A histogram ignores where things are, so motion and camera pans
      * (even of high-contrast texture) don't count, while a cut to a different shot does.
+     * The same samples find black bars ([content], [BlackBars]).
      */
     // Inline: a lambda called through an interface boxes each sample, which cost 1-5 ms a map.
     private inline fun sceneCut(lumaAt: (Int) -> Int): Boolean {
         val hist = FloatArray(HIST_BINS)
         val step = 4
+        val rowMax = IntArray((inputHeight + step - 1) / step)
+        val colMax = IntArray((inputWidth + step - 1) / step)
         var n = 0
         for (y in 0 until inputHeight step step) for (x in 0 until inputWidth step step) {
             val l = lumaAt(y * inputWidth + x)
             hist[l * HIST_BINS shr 8]++
             n++
+            if (l > rowMax[y / step]) rowMax[y / step] = l
+            if (l > colMax[x / step]) colMax[x / step] = l
         }
         for (i in hist.indices) hist[i] /= n
         val prev = prevThumb
         prevThumb = hist
-        if (prev == null) return true
         var d = 0f
-        for (i in hist.indices) d += abs(hist[i] - prev[i])
-        return d * 0.5f > SCENE_CUT // half the L1 distance: share of pixels whose brightness class changed
+        if (prev != null) for (i in hist.indices) d += abs(hist[i] - prev[i])
+        // Half the L1 distance: share of pixels whose brightness class changed.
+        val cut = prev == null || d * 0.5f > SCENE_CUT
+        run {
+            val b = blackBars?.takeIf { it.matches(inputWidth, inputHeight) } ?: BlackBars(inputWidth, inputHeight, step).also { blackBars = it }
+            b.update(rowMax, colMax, cut)
+            content = b.box
+        }
+        return cut
     }
+
+    /** Diag `sbs:depth`: the depth shaping in use. */
+    fun shapingReport(): String = "Depth shaping: curve ${normalizer.curveAmount}, black bars " +
+        (content?.joinToString(",", "box ") ?: "none")
 
     companion object {
         private val IMAGENET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)

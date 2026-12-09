@@ -69,9 +69,9 @@ data class StereoFrame(
     val showDepth: Boolean = false,
     /** HUD mode: one full-screen view (no eyes) drawn as neon outlines; overrides layout and immersive. */
     val hud: HudStyle? = null,
-    /** Immersive 3D: refine depth edges against the picture (off in the game profile, to save GPU time). */
-    val refine: Boolean = true,
     /** Immersive 3D: keep what stays still while the scene moves (a game's HUD) on the screen plane. */
+    /** Immersive 3D: refine depth edges against the picture (off in 3D Game: about 0.6 ms a frame there). */
+    val refine: Boolean = true,
     val pinStatic: Boolean = false,
     /**
      * Immersive 3D: move the depth map along with the picture's motion since the frame it was
@@ -1314,6 +1314,18 @@ uniform int uShowDepth;     // debug: draw the depth map itself
 uniform int uTaps;          // taps actually used, at most MAX_TAPS
 $TONE_MAP
 const int MAX_TAPS = $MAX_TAPS;
+// Around a crossing (over +-GRAD_SPAN picture widths, at least one tap), a moved position that jumps
+// ahead by more than JUMP_HI taps beyond the span itself crosses a gap, not a surface; under JUMP_LO
+// it is a surface. A crossing whose depth is the near side's own (ON_NEAR of the step) is the near
+// object's edge, never a gap. FILL_MARGIN (picture widths) keeps the fill off the edge's own column;
+// FILL_ROWS (picture heights) spreads it over neighbouring rows.
+const float JUMP_LO = 1.5;
+const float JUMP_HI = 3.0;
+const float GRAD_SPAN = 0.0016;
+const float ON_NEAR_LO = 0.9;
+const float ON_NEAR_HI = 0.99;
+const float FILL_MARGIN = 0.0012;
+const float FILL_ROWS = 0.0015;
 
 float depthAt(float x) { return texture2D(uDepth, vec2(x, vPic.y)).r; }
 
@@ -1331,6 +1343,11 @@ void main() {
     float x0 = p - reach;
     float d0 = depthAt(x0);
     float e0 = x0 + uShift * (d0 - 0.5) - p;
+    // What fills p: the surface crossing at [surf], or the background at [fill] for a gap, blended
+    // by [gap] (1 = all background). No crossing at all is a gap filled from the first-order guess.
+    float surf = src;
+    float fill = src;
+    float gap = 1.0;
     for (int i = 1; i < MAX_TAPS; i++) {
         if (i >= uTaps) break;
         float x1 = p - reach + stepX * float(i);
@@ -1339,13 +1356,43 @@ void main() {
         if (e0 * e1 <= 0.0) {
             float den = e0 - e1;
             float t = abs(den) > 1e-7 ? e0 / den : 0.5;
-            float d = mix(d0, d1, t);
-            if (d > nearest) { nearest = d; src = mix(x0, x1, t); }
+            // A moved position that advances far faster than the taps jumps across a depth step,
+            // over a gap the near side uncovered: interpolating there would stretch the step's own
+            // column (the object's border) across the gap, a different colour per row. Such a
+            // crossing counts as the background beside the step, a little away from the edge;
+            // between JUMP_LO and JUMP_HI as a blend, so soft depth edges don't flicker
+            // between the two from one pixel to the next.
+            // The jump is read across a fixed span around the crossing, not between the two taps:
+            // the taps sit at a different phase for every output pixel, and would call the same
+            // ramp a surface here and a gap next door. In taps, so every strength draws the line
+            // at the same width of uncovered background.
+            float xc = mix(x0, x1, t);
+            float span = max(GRAD_SPAN, stepX);
+            float dl = depthAt(xc - span);
+            float dr = depthAt(xc + span);
+            float dc = mix(d0, d1, t);
+            float onNear = (dc - min(dl, dr)) / max(abs(dr - dl), 1e-3);
+            float g = smoothstep(JUMP_LO, JUMP_HI, uShift * (dr - dl) / stepX)
+                * (1.0 - smoothstep(ON_NEAR_LO, ON_NEAR_HI, onNear));
+            float d = mix(dc, min(dl, dr), g);
+            if (d > nearest) {
+                nearest = d;
+                surf = xc;
+                fill = dl < dr ? xc - span - FILL_MARGIN : xc + span + FILL_MARGIN;
+                gap = g;
+            }
         }
         x0 = x1; d0 = d1; e0 = e1;
     }
-    vec2 uv = (uSt * vec4(clamp(src, 0.0, 1.0), vPic.y, 0.0, 1.0)).xy;
-    gl_FragColor = toSdr(texture2D(sTex, uv));
+    vec4 c = vec4(0.0);
+    if (gap < 1.0) c = texture2D(sTex, (uSt * vec4(clamp(surf, 0.0, 1.0), vPic.y, 0.0, 1.0)).xy);
+    if (gap > 0.0) {
+        // A gap is filled from one column: soften it over a few rows so it doesn't streak.
+        vec2 uv = (uSt * vec4(clamp(fill, 0.0, 1.0), vPic.y, 0.0, 1.0)).xy;
+        vec2 dy = (uSt * vec4(0.0, FILL_ROWS, 0.0, 0.0)).xy;
+        c = mix(c, 0.25 * texture2D(sTex, uv - dy) + 0.5 * texture2D(sTex, uv) + 0.25 * texture2D(sTex, uv + dy), gap);
+    }
+    gl_FragColor = toSdr(c);
 }
 """
 
@@ -1370,24 +1417,64 @@ uniform sampler2D uMotion;  // pin mask (FRAGMENT_PIN_MASK), picture coordinates
 uniform int uWarp;          // 1: read the depth where the picture was when the model saw it
 uniform sampler2D uFlow;    // FRAGMENT_FLOW: 0..1 encodes -uFlowRange..+uFlowRange, picture coordinates
 uniform vec2 uFlowRange;
+// A window whose depths span less than EDGE_RANGE is flat: the plain weighted average. From twice
+// that, if its depths fall into two groups well apart (a step, not a slope: SPLIT_GAP of the span
+// between the groups' means), the side the colour matches is taken (within EDGE_SOFT of a tie, a
+// blend of both); in between, a blend of the two answers.
+const float EDGE_RANGE = 0.08;
+const float SPLIT_GAP_LO = 0.55;
+const float SPLIT_GAP_HI = 0.75;
+const float EDGE_SOFT = 0.15;
+// Ties go to the near side: an object's antialiased border then moves with the object, instead of
+// staying behind as streaks of its colour in the uncovered background.
+const float EDGE_NEAR_BIAS = 0.2;
 
 vec3 colorAt(vec2 pic) { return texture2D(sTex, (uSt * vec4(pic, 0.0, 1.0)).xy).rgb; }
 
 float refined(vec2 off) {
     if (uDebug == 1) return texture2D(uDepth, vec2(vPic.x + off.x, 1.0 - vPic.y - off.y)).r;
     vec3 c0 = colorAt(vPic);
+    float dv[25];
+    float wv[25];
     float sum = 0.0;
     float wsum = 0.0;
+    float lo = 1.0;
+    float hi = 0.0;
     for (int y = -2; y <= 2; y++) {
         for (int x = -2; x <= 2; x++) {
             vec2 pic = vPic + vec2(float(x), float(y)) * uTexel;
             vec3 dc = colorAt(pic) - c0;
             float w = exp(-120.0 * dot(dc, dc) - 0.7 * float(x * x + y * y));
-            sum += w * texture2D(uDepth, vec2(pic.x + off.x, 1.0 - pic.y - off.y)).r;
+            float d = texture2D(uDepth, vec2(pic.x + off.x, 1.0 - pic.y - off.y)).r;
+            // Indexed by the loop indices themselves: GLSL ES 1.00 allows nothing else.
+            dv[(y + 2) * 5 + x + 2] = d;
+            wv[(y + 2) * 5 + x + 2] = w;
+            sum += w * d;
             wsum += w;
+            lo = min(lo, d);
+            hi = max(hi, d);
         }
     }
-    return sum / wsum;
+    float mean = sum / wsum;
+    // Across a depth edge that average is a ramp of in-between depths, which the view synthesis
+    // stretches into streaks. There, split the window at the middle of its range and take the side
+    // whose colours match this pixel better: the edge then follows the picture's edge as a step.
+    // A smooth slope is not split: its middle row would fall to either side by rounding, and the
+    // depth would jump by half the window's span from one pixel to the next.
+    if (hi - lo < EDGE_RANGE) return mean;
+    float mid = 0.5 * (lo + hi);
+    float wn = 0.0;
+    float dn = 0.0;
+    float wf = 0.0;
+    float df = 0.0;
+    for (int i = 0; i < 25; i++) {
+        if (dv[i] > mid) { wn += wv[i]; dn += wv[i] * dv[i]; } else { wf += wv[i]; df += wv[i] * dv[i]; }
+    }
+    float near = dn / max(wn, 1e-6);
+    float far = df / max(wf, 1e-6);
+    float a = smoothstep(0.5 - EDGE_NEAR_BIAS - EDGE_SOFT, 0.5 - EDGE_NEAR_BIAS + EDGE_SOFT, wn / (wn + wf));
+    float split = smoothstep(EDGE_RANGE, 2.0 * EDGE_RANGE, hi - lo) * smoothstep(SPLIT_GAP_LO, SPLIT_GAP_HI, (near - far) / (hi - lo));
+    return mix(mean, mix(far, near, a), split);
 }
 
 void main() {
