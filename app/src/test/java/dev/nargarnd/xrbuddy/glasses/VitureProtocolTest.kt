@@ -66,4 +66,42 @@ class VitureProtocolTest {
         assertTrue(pro.brightness && pro.dimming)
         assertFalse(VitureModel.of(0x1301)!!.capabilities(camera = false).dimming)
     }
+
+    /** A mode read back is only doubted when the phone's display cannot be showing it. */
+    @Test fun readBackIsCheckedAgainstTheDisplay() {
+        assertEquals(1920, Viture.nativeDisplayWidth(Viture.NATIVE_DISPLAY_1920_1200_120))
+        assertEquals(1920, Viture.nativeDisplayWidth(Viture.NATIVE_DISPLAY_1920_1080_60))
+        assertEquals(3840, Viture.nativeDisplayWidth(Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60))
+        assertEquals(3840, Viture.nativeDisplayWidth(Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1080_60))
+        assertEquals(-1, Viture.nativeDisplayWidth(0x30)); assertEquals(-1, Viture.nativeDisplayWidth(-3))
+        val fits = { code: Int, w: Int, hz: Float -> GlassesController.fitsDisplay(code, GlassesController.Shown(w, hz)) }
+        // The stale read-backs seen on the Beast: Standard @120 on a display 3840 wide, or 1920 wide at 60 Hz.
+        assertFalse(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 3840, 60f))
+        assertFalse(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 1920, 60.000004f))
+        assertFalse(fits(Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60, 1920, 60f))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 1920, 119.9f))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_1920_1200_60, 1920, 59.94f))
+        assertTrue(fits(0x35, 1920, 90f))
+        assertFalse(fits(0x35, 1920, 120f))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60, 3840, 60f))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1200_60, 3840, 60f))
+        // Nothing to check against: no display, an odd width or rate, an error code from the glasses.
+        assertTrue(GlassesController.fitsDisplay(Viture.NATIVE_DISPLAY_1920_1200_120, null))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 0, 0f))
+        assertTrue(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 1920, 0f))
+        assertFalse(fits(Viture.NATIVE_DISPLAY_1920_1200_120, 3840, 0f))
+        assertTrue(fits(-1, 3840, 60f))
+    }
+
+    /** The code sent first when the glasses ignore a mode they believe they are in. */
+    @Test fun siblingIsAnotherCodeOfTheSameCanvas() {
+        assertEquals(Viture.NATIVE_DISPLAY_1920_1200_60, Canvas.Standard.sibling(Viture.NATIVE_DISPLAY_1920_1200_120))
+        assertEquals(Viture.NATIVE_DISPLAY_1920_1200_120, Canvas.Standard.sibling(Viture.NATIVE_DISPLAY_1920_1200_60))
+        assertEquals(Viture.NATIVE_DISPLAY_3D_SBS_3840_1080_60, Canvas.Sbs3D.sibling(Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60))
+        assertEquals(Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1080_60, Canvas.UltraWide.sibling(Viture.NATIVE_DISPLAY_ULTRAWIDE_3840_1200_60))
+        for (c in Canvas.entries) for (code in listOf(c.code(false), c.code(true))) {
+            val other = c.sibling(code)
+            assertNotNull(other); assertTrue(other != code); assertEquals(c, Canvas.of(other!!))
+        }
+    }
 }

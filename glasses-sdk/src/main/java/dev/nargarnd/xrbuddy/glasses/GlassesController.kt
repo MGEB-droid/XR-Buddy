@@ -151,6 +151,56 @@ class GlassesController(
     @Volatile private var asked: Asked? = null
     private val canvasAsked: Canvas? get() = asked?.canvas
 
+    /** Width and refresh rate of the display the glasses show up as on the phone. */
+    data class Shown(val width: Int, val hz: Float) {
+        override fun toString() = "${width} wide @${"%.0f".format(hz)} Hz"
+    }
+
+    /**
+     * The display the glasses show up as on the phone, or null when unknown. The cross-check for the
+     * mode read back: seen on the Beast (fw 20.0.01.025), the read-back stuck at 1920x1200 @120 Hz while
+     * the display was 3840 wide, or 1920 wide at 60 Hz. Trusting it re-sent the mode at every session
+     * start, each re-plug started the session again, and the queue of commands held the worker for
+     * up to a minute; or it left the glasses at 60 Hz for good.
+     */
+    @Volatile var displayShown: () -> Shown? = { null }
+
+    /**
+     * The display mode, from the glasses but checked against the phone's display: a Standard code
+     * on a display 3840 wide (or the other way round) is not true; then the mode last sent counts, if
+     * it fits the display. Worker thread only.
+     */
+    private fun readDisplayMode(read: Int = link.nativeGetDisplayMode(), shown: Shown? = displayShown()): Int {
+        if (shown == null || fitsDisplay(read, shown) || !fitsDisplay(preferredDisplayMode, shown)) return read
+        if (read != lastImplausibleRead) {
+            log("glasses report ${Viture.nativeDisplayModeName(read)} on a display $shown; " +
+                "taking ${Viture.nativeDisplayModeName(preferredDisplayMode)}")
+        }
+        lastImplausibleRead = read
+        return preferredDisplayMode
+    }
+    private var lastImplausibleRead = 0
+
+    /**
+     * Sends [mode]; when [stale] (the glasses report [mode] while the display shows something else),
+     * sends another code of the same canvas first: the Beast ignores a mode it believes it is in
+     * (seen: 0x36 sent on a display 3840 wide changed nothing for 40 s; 0x34 re-plugged in 1.3 s).
+     * Once per link opened: seen on the Beast, after such a stall even the detour left them at 60 Hz
+     * until they were plugged in again, and every try re-plugs the display (and restarts the session).
+     * Worker thread only.
+     */
+    private fun sendDisplayModeAcross(mode: Int, stale: Boolean): Int {
+        val other = Canvas.of(mode)?.sibling(mode)
+        if (stale && other != null && !nudged) {
+            nudged = true
+            log("glasses report ${Viture.nativeDisplayModeName(mode)} already but the display is ${displayShown()}; " +
+                "sending ${Viture.nativeDisplayModeName(other)} first")
+            sendDisplayMode(other)
+        }
+        return sendDisplayMode(mode)
+    }
+    private var nudged = false
+
     /** Uptime of the last display-mode command. Worker thread only. */
     private var modeSentAt = 0L
 
@@ -417,6 +467,7 @@ class GlassesController(
                 connection?.close()
                 val conn = usb.openDevice(device) ?: throw IllegalStateException("openDevice returned null")
                 connection = conn
+                nudged = false
                 val pid = device.productId
                 link = chooseLink(pid)
                 link.stateListener = ::onDeviceState
@@ -538,7 +589,7 @@ class GlassesController(
             displayDistance = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayDistance() else -1,
             sideMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetSideMode() else -1,
             wearStatus = link.getWearStatus(),
-            displayMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayMode() else link.getDisplayModeSafe(),
+            displayMode = if (nativeMode == Viture.MODE_NATIVE) readDisplayMode() else link.getDisplayModeSafe(),
         )
     }
 
@@ -557,8 +608,10 @@ class GlassesController(
             // Several calls can queue up behind a switch (a film opened and closed again at once):
             // only the newest counts, and none is needed when the glasses are already there.
             if (canvasAsked != canvas) { log("Glasses canvas -> ${canvas.label} skipped: ${canvasAsked?.label} was asked for since"); return@runWhenConnected }
+            // The raw read-back: the plausibility check in [readDisplayMode] leans on the mode last sent,
+            // and that is not where a new canvas stands; a code that does not fit the display is sent.
             val now = link.nativeGetDisplayMode()
-            if (Canvas.of(now) == canvas) {
+            if (Canvas.of(now) == canvas && fitsDisplay(now, displayShown())) {
                 log("Glasses canvas -> ${canvas.label}: already there")
                 // They may have got there on their own (their buttons, a command taken late): this is
                 // now the mode to keep, as if it had been sent, or the next session start reverts it.
@@ -577,7 +630,7 @@ class GlassesController(
                 report("native_set_dof", link.nativeSetDof(Viture.DOF_3))
             }
             var mode = canvas.code(prefer120Hz)
-            var r = sendDisplayMode(mode)
+            var r = sendDisplayModeAcross(mode, stale = now == mode)
             val fallback = canvas.fallback
             if (r != Viture.SUCCESS && fallback != null) {
                 mode = fallback
@@ -625,14 +678,20 @@ class GlassesController(
         // A session start often follows a mode change (the re-plug restarts it): the mode read back
         // is only true once that switch has settled, and sending the mode again before would be lost.
         awaitModeSettled()
-        val currentMode = link.nativeGetDisplayMode()
+        val read = link.nativeGetDisplayMode()
+        val shown = displayShown()
+        val currentMode = readDisplayMode(read, shown)
+        // The glasses report the mode to keep, but the display shows another: they believe they are there.
+        val stale = currentMode == preferredDisplayMode && !fitsDisplay(currentMode, shown)
         if (probing) {
             log("standard mode: display-mode probe in progress, leaving ${Viture.nativeDisplayModeName(currentMode)} alone")
-        } else if (currentMode != preferredDisplayMode) {
-            var r = sendDisplayMode(preferredDisplayMode)
+        } else if (currentMode != preferredDisplayMode || (stale && !nudged)) {
+            var r = sendDisplayModeAcross(preferredDisplayMode, stale)
             if (r != Viture.SUCCESS) { Thread.sleep(1500); modeSentAt = 0L; r = sendDisplayMode(preferredDisplayMode) }
             report("native_set_display_mode(0x${preferredDisplayMode.toString(16)}) from 0x${currentMode.toString(16)}", r)
             log("standard mode: display mode 0x${currentMode.toString(16)} -> 0x${preferredDisplayMode.toString(16)}: ${Viture.describe(r)}")
+        } else if (stale) {
+            log("standard mode: the glasses stay at ${displayShown()} instead of ${Viture.nativeDisplayModeName(preferredDisplayMode)}; plugging them in again may help")
         }
         if (link.nativeGetDof() != dof) report("native_set_dof", link.nativeSetDof(dof))
         report("native_recenter", link.nativeRecenter())
@@ -891,6 +950,19 @@ class GlassesController(
     }
 
     companion object {
+        /**
+         * False only when [code] is a known mode and [shown] (the phone's display) cannot be showing it:
+         * another width, or a refresh rate more than 10 Hz off. An unknown width or rate counts as fitting.
+         */
+        fun fitsDisplay(code: Int, shown: Shown?): Boolean {
+            if (shown == null) return true
+            val w = Viture.nativeDisplayWidth(code)
+            val hz = Viture.nativeDisplayRefresh(code)
+            val widthFits = shown.width <= 0 || w < 0 || w == shown.width
+            val rateFits = shown.hz <= 0f || hz < 0 || kotlin.math.abs(shown.hz - hz) < 10f
+            return widthFits && rateFits
+        }
+
         private const val ACTION_USB_PERMISSION = "dev.nargarnd.xrbuddy.USB_PERMISSION"
         private const val IDLE_RELEASE_MS = 15_000L
         private const val PROBE_READBACK_MS = 4_000L
@@ -899,8 +971,13 @@ class GlassesController(
          * mode read back is true (the display-mode callback arrives 2.6-2.8 s after the command).
          */
         private const val MODE_SETTLE_MS = 3_000L
-        /** How long a canvas asked for with [setCanvas] is trusted while its command has not gone out. */
-        private const val CANVAS_ASKED_MS = 10_000L
+        /**
+         * How long a canvas asked for with [setCanvas] is trusted while its command has not gone out.
+         * Long enough for a queue of switches (each waits out the one before): when it ran out first,
+         * a 3D desktop turned off while its SBS switch was still queued saw Standard, did not switch
+         * back, and the queued switch left the glasses in SBS.
+         */
+        private const val CANVAS_ASKED_MS = 60_000L
         /** Gap between commands of a batch. */
         private const val PACE_MS = 150L
         /** A head-tracking switch takes a moment on the glasses before other values are safe to send. */

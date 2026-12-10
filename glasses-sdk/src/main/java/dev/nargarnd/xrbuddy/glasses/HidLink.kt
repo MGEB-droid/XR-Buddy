@@ -133,7 +133,7 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
 
     /** A getter: status byte, then a one-byte value. */
     private fun get(msgId: Int): Int {
-        val r = request(msgId) ?: return Viture.ERROR_NO_DATA
+        val r = request(msgId) ?: return noReply(msgId)
         if (r.payload.size < 2) return Viture.ERROR_DATA_PARSE
         return if (r.payload[0].toInt() == 0) r.payload[1].toInt() and 0xff else Viture.ERROR_DEVICE_REJECTED
     }
@@ -144,9 +144,15 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
      */
     private fun set(msgId: Int, payload: ByteArray, ackRequired: Boolean = true): Int {
         val r = request(msgId, payload, if (ackRequired) 1_000 else 400)
-            ?: return if (ackRequired) Viture.ERROR_NO_DATA else Viture.SUCCESS
+            ?: return if (ackRequired) noReply(msgId) else Viture.SUCCESS
         if (r.payload.isEmpty()) return Viture.SUCCESS
         return if (r.payload[0].toInt() == 0) Viture.SUCCESS else Viture.ERROR_DEVICE_REJECTED
+    }
+
+    /** A request the glasses left unanswered: logged, since every one stalls the worker for a second. */
+    private fun noReply(msgId: Int): Int {
+        log("hid: no reply to 0x%04X".format(msgId))
+        return Viture.ERROR_NO_DATA
     }
 
     private fun b(v: Int) = byteArrayOf(v.toByte())
