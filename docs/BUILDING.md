@@ -118,14 +118,41 @@ in 16–19 ms against 31 ms on the GPU.
    on-glasses 3DoF, and recenters.
 4. `GlassesHomeActivity` is launched on the glasses display and stays resident (without a task there
    HyperOS mirrors the phone). Apps start from it with `am start --display N` through the shell service.
-5. `GlassesAudio` makes the glasses' DisplayPort audio Android's preferred output for media, through
+5. Where apps can't run on the glasses display (Android 17 without desktop mode), they run on a
+   virtual work display that an overlay window (`RendererOverlay`) shows on the glasses. That costs a
+   second composition: the virtual display composes its apps, then the glasses compose the overlay.
+   Settings › Glasses picture (`PicturePath`) chooses how the picture gets there:
+   - **Auto** (default): apps on the glasses display where the phone allows it, else the work display
+     shown as a mirror.
+   - **Mirror**: always the work display, shown as a mirror of its windows. The shell service asks the
+     window manager for a mirror of the work display (`IWindowManager.mirrorDisplay`, shell holds
+     `READ_FRAME_BUFFER`); the overlay puts it on top of its view, over an opaque black backdrop, so
+     the glasses compose the apps' own buffers in one pass. Where the phone refuses the mirror, the
+     composed picture stays.
+   - **Work display**: always the composed work display, two compositions.
+
+   Between the work display and its mirror the switch is live; to or from apps on the glasses display
+   the session restarts and reopens its apps. Measured with Perfetto on an Honor Magic V3 (Android 17)
+   with the Beast at 1920x1200 @120 Hz, a 60 fps video, from the video buffer latched to the glasses'
+   present (about 355 frames each):
+
+   | Picture path | Median | p95 | Max |
+   |---|---|---|---|
+   | Work display (composed) | 12.6 ms | 14.2 ms | 15.4 ms |
+   | Mirror | 3.4 ms | 4.8 ms | 6.7 ms |
+   | Apps on the glasses display | 4.1 ms | 5.0 ms | 5.7 ms |
+
+   The mirror saves one refresh (about 9 ms at 120 Hz, 17 ms at 60 Hz) and is as fast as apps on the
+   glasses display. The AI 3D desktop and the HUD keep their own renderer: the mirror is for the plain
+   work display only. Diag `picture`.
+6. `GlassesAudio` makes the glasses' DisplayPort audio Android's preferred output for media, through
    the shell service (shell holds `MODIFY_AUDIO_ROUTING`), when the glasses offer it: their USB audio
    crackles on some phones. It is removed 5 s after the session ends. Diag `audio`.
-6. Unplugging or stopping restores everything from the journal; a stale journal is restored on the
+7. Unplugging or stopping restores everything from the journal; a stale journal is restored on the
    next start. A restart on the same glasses (a mode switch re-plugs or replaces the display) keeps
    the configuration and the journal: WindowManager keeps a display's density and letterbox setting
    per unique id, so setting them again would only make the apps there reconfigure twice.
-7. The foreground service stays up while the glasses are on USB, so a display re-plug (canvas or
+8. The foreground service stays up while the glasses are on USB, so a display re-plug (canvas or
    refresh change) resumes the session by itself. On Android 17 (HyperOS) such a re-plug lasts
    about 1.1 s and the display comes back under the same id: `GlassesDisplayMonitor` reports it as
    the same display with a higher `plug` count, and the session restarts on that. Should a canvas

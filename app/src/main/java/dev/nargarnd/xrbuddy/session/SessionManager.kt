@@ -103,6 +103,8 @@ class SessionManager(
         val refresh120: Boolean = true,
         /** Draw the cursor overlay on the glasses (off = no cursor, for audio A/B testing). */
         val drawCursor: Boolean = true,
+        /** How apps reach the glasses outside AI 3D and HUD ([PicturePath]). */
+        val picturePath: PicturePath = PicturePath.Auto,
         /** In a session, media plays on the glasses' DisplayPort audio when they offer it ([GlassesAudio]). */
         val displayAudio: Boolean = true,
         val display: DisplayConfig.Prefs = DisplayConfig.Prefs(),
@@ -754,11 +756,50 @@ class SessionManager(
     /**
      * Whether apps may be launched on the glasses display itself. Android 17 lets an external display
      * host apps only on phones that support desktop mode; elsewhere it mirrors the phone (HyperOS 4
-     * forces `mirror_built_in_display` on) and refuses launches there. Diag `workdisplay:on|off|auto`.
+     * forces `mirror_built_in_display` on) and refuses launches there. Settings › Glasses picture
+     * ([PicturePath]) can choose the work display everywhere. Diag `workdisplay:on|off|auto`.
      */
-    fun glassesHostApps(): Boolean = forceWorkDisplay?.not()
-        ?: (android.os.Build.VERSION.SDK_INT < 37 ||
-            android.provider.Settings.Secure.getInt(context.contentResolver, "mirror_built_in_display", 0) == 0)
+    fun glassesHostApps(): Boolean = forceWorkDisplay?.not() ?: _settings.value.picturePath.hostsApps(
+        android.os.Build.VERSION.SDK_INT,
+        android.provider.Settings.Secure.getInt(context.contentResolver, "mirror_built_in_display", 0),
+    )
+
+    /**
+     * Settings › Glasses picture. Between the work display and its mirror the change is live; between
+     * apps on the glasses display and the work display the session restarts, its apps reopened.
+     */
+    fun setPicturePath(path: PicturePath) {
+        updateSettings { it.copy(picturePath = path) }
+        desktop.wantMirror(path.mirrors)
+        if (_state.value !is State.Active) return
+        scope.launch {
+            // Quick taps run one after another: each compares with the session the last one left.
+            pictureSwitch.withLock { applyPicturePath(path) }
+        }
+    }
+
+    /** [glassesHostApps] when the running session started. */
+    @Volatile private var sessionHostApps = false
+
+    /** Serialises [setPicturePath]'s restarts. */
+    private val pictureSwitch = Mutex()
+
+    private suspend fun applyPicturePath(path: PicturePath) {
+        if (_settings.value.picturePath != path) return // a later tap superseded this one
+        if (_state.value !is State.Active) return
+        if (glassesHostApps() != sessionHostApps) {
+            log("Glasses picture: ${path.key}; restarting the session")
+            switchingUntil = android.os.SystemClock.uptimeMillis() + SWITCH_GRACE_MS
+            rememberAppsForSwitch()
+            restartNow()
+        } else {
+            log("Glasses picture: ${path.key}; mirror ${desktop.setMirror(path.mirrors)}")
+        }
+    }
+
+    /** For the diag log and the device report: the glasses picture as it is now. */
+    fun pictureDiag(): String =
+        "path=${_settings.value.picturePath.key} hostApps=${glassesHostApps()} forced=$forceWorkDisplay mirror=${desktop.mirrorState}"
 
     /** Debug override: true = always the virtual work display, false = never, null = automatic. */
     @Volatile var forceWorkDisplay: Boolean? = null
@@ -1262,6 +1303,7 @@ class SessionManager(
         try {
             _state.value = State.Starting(info.displayId, "configuring display")
             val hostApps = glassesHostApps()
+            sessionHostApps = hostApps
             val displayPrefs = _settings.value.display
             val wanted = displayPrefs.ignoreOrientation
             withContext(Dispatchers.IO) {
@@ -1298,6 +1340,7 @@ class SessionManager(
                 // On a failure apps fall back to the glasses display. Where it can't host them, leaving it
                 // unconfigured is right; with `workdisplay:on` (debug) on a phone where it can, it stays
                 // unconfigured for that session.
+                desktop.wantMirror(_settings.value.picturePath.mirrors)
                 desktop.start(info.displayId, look, displayPrefs.density, useOverlay = overlayOnly, plainSize = android.util.Size(info.width, info.height))?.let { work = it }
                     ?: log("$what unavailable; starting a normal session")
             }
@@ -1595,6 +1638,7 @@ class SessionManager(
             ?: if (prefs.getBoolean("wideCanvas", false)) Canvas.UltraWide else Canvas.Standard,
         refresh120 = prefs.getBoolean("refresh120", true),
         drawCursor = prefs.getBoolean("drawCursor", true),
+        picturePath = PicturePath.of(prefs.getString("picturePath", null)),
         displayAudio = prefs.getBoolean("displayAudio", true),
         desktop3d = prefs.getBoolean("desktop3d", false),
         desktopGame = prefs.getBoolean("desktopGame", false),
@@ -1634,6 +1678,7 @@ class SessionManager(
             .remove("wideCanvas")
             .putBoolean("refresh120", s.refresh120)
             .putBoolean("drawCursor", s.drawCursor)
+            .putString("picturePath", s.picturePath.key)
             .putBoolean("displayAudio", s.displayAudio)
             .putBoolean("desktop3d", s.desktop3d)
             .putBoolean("desktopGame", s.desktopGame)

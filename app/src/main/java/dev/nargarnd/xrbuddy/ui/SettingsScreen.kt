@@ -19,6 +19,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.unit.sp
+import dev.nargarnd.xrbuddy.session.PicturePath
 import dev.nargarnd.xrbuddy.session.SessionManager
 import dev.nargarnd.xrbuddy.ui.theme.Xr
 import androidx.compose.runtime.Composable
@@ -205,7 +206,31 @@ internal fun AdvancedSettingsScreen(onBack: () -> Unit) {
             Divider()
             ToggleRow("Draw cursor on the glasses", settings.drawCursor, caption = "Needs a session restart") { v -> app.session.updateSettings { it.copy(drawCursor = v) } }
             Divider()
+            ValueRow("Glasses picture", pictureLabel(settings.picturePath))
+            Segmented(
+                PicturePath.entries.map { it.ordinal to pictureLabel(it) },
+                selected = settings.picturePath.ordinal,
+            ) { i -> app.session.setPicturePath(PicturePath.entries[i]) }
+            Text(
+                pictureCaption(settings.picturePath),
+                color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
+            )
+            Divider()
             AvailableWhen(if (dev.nargarnd.xrbuddy.session.PhoneProfile.hasXiaomiRecents) null else "Xiaomi phones only") { ToggleRow("Xiaomi Recents on the glasses", settings.useXiaomiRecents, caption = "Experimental; replaces the running-apps overlay") { v -> app.session.updateSettings { it.copy(useXiaomiRecents = v) } } }
         }
     }
+}
+
+/** The label of a [PicturePath] in Settings. */
+private fun pictureLabel(path: PicturePath) = when (path) {
+    PicturePath.Auto -> "Auto"
+    PicturePath.Composed -> "Work display"
+    PicturePath.Mirror -> "Mirror"
+}
+
+/** What a [PicturePath] does, under the choice. */
+private fun pictureCaption(path: PicturePath) = when (path) {
+    PicturePath.Auto -> "Apps on the glasses display where the phone allows it, else on the work display shown as a mirror."
+    PicturePath.Composed -> "Apps on a work display drawn onto the glasses: one frame more latency (about 9 ms at 120 Hz). Use it if the mirror shows something wrong."
+    PicturePath.Mirror -> "Apps always on the work display, shown as a mirror of its windows: one frame less latency for every app. Falls back to the work display where the phone refuses."
 }

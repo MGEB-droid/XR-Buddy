@@ -213,6 +213,12 @@ class DiagReceiver : BroadcastReceiver() {
                 app.log.log("Letterbox setting: ${app.session.settings.value.display.ignoreOrientation}; glasses display: ${physical ?: "not checked"}; " +
                     "work display: ${work ?: "not checked"}; forced value where apps run: ${app.session.letterboxForced.value ?: "none"}")
             }
+            // Settings › Glasses picture: "auto", "composed" or "mirror" sets it (live, or a session restart
+            // between the glasses display and the work display); always logs the path and the mirror's state.
+            "picture" -> {
+                if (arg in PicturePath.entries.map { it.key }) app.session.setPicturePath(PicturePath.of(arg))
+                app.log.log("picture: ${app.session.pictureDiag()}")
+            }
             // Which glasses layer is used: "generic" treats VITURE glasses as display-only (to try the
             // generic path on them), "auto" goes back. "displays:accept|forget" answer for an unknown display.
             // Guided setup: "reset" makes it first-run again, "show" opens it, "sim:noshizuku|off"

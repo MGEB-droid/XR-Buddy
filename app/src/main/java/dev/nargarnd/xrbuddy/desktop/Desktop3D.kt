@@ -114,6 +114,7 @@ class Desktop3D(
         }
         if (id < 0) { log("$label: creating the virtual display failed (see logcat XrBuddyShell)"); stop(); return null }
         displayId = id
+        if (mirrorWanted) log("$label: mirror ${applyMirror()}") else mirrorState = "off"
         log("$label: apps on display $id (${size.width}x${size.height} @$density dpi), shown on display $physicalDisplayId" +
             (if (overlay != null) " by an overlay window" else "") +
             when {
@@ -141,6 +142,46 @@ class Desktop3D(
     }
 
     /**
+     * While [mirrorWanted], the plain overlay shows a mirror of the work display's windows over the
+     * picture the virtual display composed: the glasses compose the apps' own layers, one composition
+     * less, for every app (Settings › Glasses picture). Kept across restarts of the desktop. Where it
+     * is refused, the composed picture stays: nothing is lost.
+     */
+    @Volatile var mirrorWanted = false
+        private set
+
+    /** What the mirror did last, for the diag log and the device report. */
+    @Volatile var mirrorState = "off"
+        private set
+
+    /** Sets [mirrorWanted] for the next start without touching a running desktop. */
+    fun wantMirror(on: Boolean) { mirrorWanted = on }
+
+    /** Turns the mirror on or off now (and for later starts); returns what happened. */
+    suspend fun setMirror(on: Boolean): String {
+        mirrorWanted = on
+        return applyMirror()
+    }
+
+    private suspend fun applyMirror(): String {
+        val result = mirrorOutcome()
+        mirrorState = result
+        return result
+    }
+
+    private suspend fun mirrorOutcome(): String {
+        val o = overlay ?: return "off (no overlay renderer)"
+        val id = displayId
+        if (!mirrorWanted || look !is Look.Plain || id < 0) {
+            withContext(Dispatchers.Main) { o.setMirror(null, size) }
+            return if (mirrorWanted) "off (only the plain work display)" else "off"
+        }
+        val sc = withContext(Dispatchers.IO) { runCatching { shell.service?.mirrorDisplay(id) }.getOrNull() }
+            ?: return "refused, composed picture kept (see logcat XrBuddyShell)"
+        return withContext(Dispatchers.Main) { if (o.setMirror(sc, size)) "on, display $id mirrored" else "could not attach, composed picture kept" }
+    }
+
+    /**
      * Releases the virtual display and closes the renderer. Apps still on the display move to the
      * phone, the same as when the glasses are unplugged; they can be reopened on the glasses.
      */
@@ -148,6 +189,7 @@ class Desktop3D(
         val id = displayId
         displayId = -1
         surfaceWaiter = null
+        mirrorState = "off"
         if (id >= 0) runCatching { shell.service?.releaseVirtualDisplay(id) }.onFailure { log("3D desktop: release failed: $it") }
         Desktop3DActivity.current?.let { runCatching { it.finishAndRemoveTask() } }
         overlay?.let { o -> overlay = null; android.os.Handler(android.os.Looper.getMainLooper()).post { o.hide() } }
