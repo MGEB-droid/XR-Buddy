@@ -55,6 +55,12 @@ interface IShellService {
     /** As createVirtualDisplay, asking for refreshRate (Hz) instead of the default 60. */
     int createVirtualDisplayAt(String name, int width, int height, int densityDpi, int flags, in Surface surface, float refreshRate) = 32;
 
+    /**
+     * Grants packageName the permission for the USB device deviceName (UsbManager.grantPermission,
+     * MANAGE_USB), as the system dialog would; valid until the device is unplugged. Returns "ok" or why not.
+     */
+    String grantUsbPermission(String deviceName, String packageName) = 33;
+
     // ---- Audio routing (shell holds MODIFY_AUDIO_ROUTING) ----
 
     /**

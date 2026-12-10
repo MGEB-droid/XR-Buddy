@@ -360,6 +360,33 @@ class ShellService : IShellService.Stub {
         }
     }
 
+    override fun grantUsbPermission(deviceName: String, packageName: String): String = try {
+        val base = context ?: error("Shizuku gave no Context")
+        val usb = base.getSystemService(android.hardware.usb.UsbManager::class.java)
+        // Shizuku runs this process as a system thread, where UsbDevice refuses (checkArgument, Android 17)
+        // the system's serial reader proxy when it is unparcelled; read the list as an app would.
+        val device = asAppThread { usb.deviceList[deviceName] } ?: error("no USB device $deviceName")
+        android.hardware.usb.UsbManager::class.java
+            .getMethod("grantPermission", android.hardware.usb.UsbDevice::class.java, String::class.java)
+            .invoke(usb, device, packageName)
+        Log.i(TAG, "USB permission for $deviceName granted to $packageName")
+        "ok"
+    } catch (t: Throwable) {
+        val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        Log.w(TAG, "grantUsbPermission($deviceName, $packageName) failed", cause)
+        "failed: ${cause.javaClass.simpleName}: ${cause.message}"
+    }
+
+    /** Runs [block] with ActivityThread.isSystem() false; one at a time, the flag restored after. */
+    private fun <T> asAppThread(block: () -> T): T = synchronized(SYSTEM_FLAG_LOCK) {
+        val cls = Class.forName("android.app.ActivityThread")
+        val thread = cls.getMethod("currentActivityThread").invoke(null) ?: return block()
+        val flag = cls.getDeclaredField("mSystemThread").apply { isAccessible = true }
+        val was = flag.getBoolean(thread)
+        flag.setBoolean(thread, false)
+        try { block() } finally { flag.setBoolean(thread, was) }
+    }
+
     override fun releaseVirtualDisplay(displayId: Int) {
         synchronized(virtualDisplays) { virtualDisplays.remove(displayId) }?.release()
     }
@@ -414,6 +441,7 @@ class ShellService : IShellService.Stub {
 
     companion object {
         private const val TAG = "XrBuddyShell"
+        private val SYSTEM_FLAG_LOCK = Any()
         private const val EXEC_TIMEOUT_S = 30L
         private const val POWER_MODE_OFF = 0
         private const val POWER_MODE_NORMAL = 2

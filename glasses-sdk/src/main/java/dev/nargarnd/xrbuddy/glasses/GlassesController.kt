@@ -111,6 +111,13 @@ class GlassesController(
     private var refusedLogged = false
 
     /**
+     * Grants this app the USB permission for a device without the system dialog (the shell
+     * service holds MANAGE_USB); returns what happened, "ok" when granted. Null or a failure: the
+     * dialog is shown as before. Set by the app.
+     */
+    @Volatile var grantPermission: ((UsbDevice) -> String?)? = null
+
+    /**
      * When true, the USB control link is closed after [IDLE_RELEASE_MS] without commands and
      * reopened on demand. While released no state callbacks (buttons, wear sensor) arrive.
      * Flipping it re-arms or cancels the pending release immediately.
@@ -347,6 +354,7 @@ class GlassesController(
         if (cur.phase == Phase.Connecting) return
         if (pendingPermissionFor == device.deviceName) { log("connect: still waiting for USB permission"); return }
 
+        grantThroughShell(device)
         if (usb.hasPermission(device)) {
             open(device)
         } else {
@@ -382,7 +390,8 @@ class GlassesController(
             connect(device)
             return
         }
-        // Granted meanwhile (the old dialog answered, its broadcast missed): open the link.
+        // Granted meanwhile (the old dialog answered, its broadcast missed, or the shell now ready): open the link.
+        grantThroughShell(device)
         if (usb.hasPermission(device)) {
             pendingPermissionFor = null
             open(device)
@@ -392,6 +401,14 @@ class GlassesController(
         // is answered no request is open, and the receiver ignores a later answer to the old one.
         log("connect: asking again for USB permission (the last dialog was not answered)")
         usb.requestPermission(device, permissionIntent())
+    }
+
+    /** Asks [grantPermission] for the USB permission when it is not held; logs what happened. */
+    private fun grantThroughShell(device: UsbDevice) {
+        if (usb.hasPermission(device)) return
+        val grant = grantPermission ?: return
+        val r = runCatching { grant(device) }.getOrElse { "failed: $it" }
+        log("connect: USB permission through the shell: ${r ?: "shell not ready"}")
     }
 
     private fun permissionIntent(): PendingIntent = PendingIntent.getBroadcast(
