@@ -164,7 +164,7 @@ internal fun SbsScreen(onBack: () -> Unit) {
                         Pill("+10 s", modifier = Modifier.weight(1f)) { sbs.seekBy(10_000) }
                         Pill("Stop", modifier = Modifier.weight(1f)) { sbs.stop() }
                     }
-                    Text("Tap on the glasses pauses too; Back on the trackpad stops.", color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
+                    Text("The phone shows the film remote while it plays; tap on the glasses pauses too.", color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 10.dp))
                 }
                 SbsSession.State.Restoring -> Unit
             }
@@ -220,7 +220,7 @@ internal fun SbsScreen(onBack: () -> Unit) {
         }
 
         Text(
-            "Playing switches the glasses to the 3D SBS canvas (the display blinks, the session restarts) and switches back when done. The trackpad cursor shows in one eye only while in SBS.",
+            "Playing switches the glasses to the 3D SBS canvas (the display blinks, the session restarts) and switches back when done. Meanwhile the phone is the film's remote, and the glasses show no cursor.",
             color = Xr.TextDim, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 4.dp),
         )
     }
@@ -313,7 +313,7 @@ private fun Thumbnail(uri: Uri?, sbs: SbsSession, width: Dp) {
 /** Position slider: follows playback, seeks once on release. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit) {
+internal fun SeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit) {
     var dragging by remember { mutableStateOf<Float?>(null) }
     val max = durationMs.coerceAtLeast(1).toFloat()
     Slider(
@@ -338,7 +338,7 @@ private fun layoutName(f: StereoFrame): String = when (f.layout) {
     EyeLayout.Mono -> if (f.immersive > 0f) "AI 3D" else "2D"
 }
 
-private fun clock(ms: Long): String {
+internal fun clock(ms: Long): String {
     val s = ms / 1000
     return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
 }

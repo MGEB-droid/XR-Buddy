@@ -15,7 +15,11 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.ExoPlayer
 import dev.nargarnd.xrbuddy.XrBuddyApp
 import dev.nargarnd.xrbuddy.glasses.Canvas
@@ -96,7 +100,7 @@ class SbsSession(private val app: XrBuddyApp) {
     }
 
     /** A video opened from XR Buddy, newest first in [recent]; [positionMs] is where it was left (= duration when watched). */
-    data class Recent(val uri: Uri, val title: String, val durationMs: Long = 0, val positionMs: Long = 0) {
+    data class Recent(val uri: Uri, val title: String, val durationMs: Long = 0, val positionMs: Long = 0, val subtitleUri: Uri? = null) {
         val watched get() = durationMs > 0 && positionMs >= durationMs - minOf(END_MARGIN_MS, durationMs / 20)
         /** Where playback starts: where it was left, unless that is the very start or the end. */
         val resumeAtMs get() = if (positionMs >= RESUME_MIN_MS && !watched) positionMs else 0L
@@ -124,6 +128,23 @@ class SbsSession(private val app: XrBuddyApp) {
     private val thumbs = HashMap<Uri, Bitmap>()
     private val _strength = MutableStateFlow(prefs.getString("strength", null)?.let { n -> Strength.entries.firstOrNull { it.name == n } } ?: Strength.Medium)
     val strength: StateFlow<Strength> = _strength
+
+    /** The playing film's audio and subtitle tracks, for the film remote. */
+    private val _tracks = MutableStateFlow(FilmTracks())
+    val tracks: StateFlow<FilmTracks> = _tracks
+
+    /** The subtitles to show now, drawn once per eye by the player on the glasses. */
+    private val _cues = MutableStateFlow<List<Cue>>(emptyList())
+    val cues: StateFlow<List<Cue>> = _cues
+
+    /** The name of the subtitle file loaded for the playing film, its track's label; null for none. */
+    private var subtitleFile: String? = null
+    /** A subtitle file was just loaded: select its track once the player lists it. */
+    private var selectSubtitleFile = false
+    /** The audio track picked before a subtitle file re-prepared the film, picked again once listed. */
+    private var keepAudio: androidx.media3.common.Format? = null
+    /** The film remote was opened for the playing film (once per film). */
+    private var remoteOpened = false
 
     /** The running depth engine while Immersive 3D is playing, for [StereoView]. */
     private val _depth = MutableStateFlow<DepthEngine?>(null)
@@ -312,7 +333,10 @@ class SbsSession(private val app: XrBuddyApp) {
         videoSize = VideoSize.UNKNOWN
         hdr = HdrTransfer.None
         peakNits = 1000f
-        p.setMediaItem(MediaItem.fromUri(uri), _recent.value.firstOrNull { it.uri == uri }?.resumeAtMs ?: 0L)
+        // Another film: its own subtitle file, and the player's default tracks (not the last film's picks or "off").
+        val subtitle = savedSubtitle(uri)
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().clearOverrides().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+        p.setMediaItem(mediaItem(uri, subtitle), _recent.value.firstOrNull { it.uri == uri }?.resumeAtMs ?: 0L)
         p.prepare()
         _depth.value?.reset()
         publishPlaying()
@@ -379,8 +403,15 @@ class SbsSession(private val app: XrBuddyApp) {
 
     private fun release(r: Recent) {
         if (r.uri.scheme == "content") runCatching { app.contentResolver.releasePersistableUriPermission(r.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        r.subtitleUri?.let { releaseSubtitle(it, keptBy = _recent.value.filter { o -> o.uri != r.uri }) }
         thumbs.remove(r.uri)
         File(app.cacheDir, "sbs-thumbs/${r.uri.toString().hashCode().toUInt().toString(16)}.jpg").delete()
+    }
+
+    /** Gives back the read access kept for a subtitle file no recent film uses any more (Android limits how many an app holds). */
+    private fun releaseSubtitle(sub: Uri, keptBy: List<Recent> = _recent.value) {
+        if (sub.scheme != "content" || keptBy.any { it.subtitleUri == sub }) return
+        runCatching { app.contentResolver.releasePersistableUriPermission(sub, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     }
 
     /** Stores where the playing file was left, for resuming it and for the sheet's progress bars. */
@@ -403,7 +434,8 @@ class SbsSession(private val app: XrBuddyApp) {
             val a = JSONArray(json)
             (0 until a.length()).map { i ->
                 val o = a.getJSONObject(i)
-                Recent(Uri.parse(o.getString("uri")), o.optString("title"), o.optLong("duration"), o.optLong("position"))
+                Recent(Uri.parse(o.getString("uri")), o.optString("title"), o.optLong("duration"), o.optLong("position"),
+                    o.optString("subtitle").takeIf { it.isNotEmpty() }?.let(Uri::parse))
             }
         }.getOrDefault(emptyList())
     }
@@ -411,7 +443,11 @@ class SbsSession(private val app: XrBuddyApp) {
     private fun saveRecent(list: List<Recent>) {
         _recent.value = list
         val a = JSONArray()
-        list.forEach { a.put(JSONObject().put("uri", it.uri.toString()).put("title", it.title).put("duration", it.durationMs).put("position", it.positionMs)) }
+        list.forEach { r ->
+            val o = JSONObject().put("uri", r.uri.toString()).put("title", r.title).put("duration", r.durationMs).put("position", r.positionMs)
+            r.subtitleUri?.let { o.put("subtitle", it.toString()) }
+            a.put(o)
+        }
         prefs.edit().putString("recent", a.toString()).apply()
     }
 
@@ -534,16 +570,96 @@ class SbsSession(private val app: XrBuddyApp) {
         peakNits = 1000f
         player?.release()
         playingUri = uri
-        val resumeAt = _recent.value.firstOrNull { it.uri == uri }?.resumeAtMs ?: 0L
+        remoteOpened = false
+        val recent = _recent.value.firstOrNull { it.uri == uri }
+        val resumeAt = recent?.resumeAtMs ?: 0L
         if (resumeAt > 0) log("SBS: resuming at ${resumeAt / 1000} s")
+        val subtitle = savedSubtitle(uri)
         player = ExoPlayer.Builder(app).build().apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             addListener(listener)
-            setMediaItem(MediaItem.fromUri(uri), resumeAt)
+            setMediaItem(mediaItem(uri, subtitle), resumeAt)
             playWhenReady = false // starts when the glasses surface is attached
             prepare()
         }
         updateDepth()
+    }
+
+    /**
+     * The subtitle file loaded for [film] last time, if it can still be read, and the state that
+     * selects it once the player lists it. Opened on the main thread at a film's start: a local
+     * file or a provider's cached copy; a cloud provider that has to download it delays the start.
+     */
+    private fun savedSubtitle(film: Uri): Uri? {
+        val sub = _recent.value.firstOrNull { it.uri == film }?.subtitleUri?.takeIf { sub ->
+            runCatching { app.contentResolver.openInputStream(sub)?.close() }
+                .onFailure { log("SBS: the subtitle file loaded for this film can't be read any more ($it)") }.isSuccess
+        }
+        subtitleFile = sub?.let(::displayName)
+        selectSubtitleFile = sub != null
+        keepAudio = null
+        return sub
+    }
+
+    /** [film], with [subtitle] (a file the user loaded) as an extra subtitle track. */
+    private fun mediaItem(film: Uri, subtitle: Uri?): MediaItem {
+        val b = MediaItem.Builder().setUri(film)
+        val name = subtitle?.let(::displayName)
+        val mime = name?.let(FilmTracks::subtitleMime)
+        if (subtitle != null && mime != null) {
+            b.setSubtitleConfigurations(listOf(
+                MediaItem.SubtitleConfiguration.Builder(subtitle).setMimeType(mime).setLabel(name).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build(),
+            ))
+        }
+        return b.build()
+    }
+
+    /**
+     * Film remote: plays [key]'s track (`<group>:<track>`, see [FilmTracks]) of [type]
+     * (C.TRACK_TYPE_AUDIO or C.TRACK_TYPE_TEXT); a null [key] turns subtitles off.
+     */
+    fun selectTrack(type: Int, key: String?) {
+        val p = player ?: return
+        val b = p.trackSelectionParameters.buildUpon()
+        if (key == null) {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            log("SBS: subtitles off")
+        } else {
+            val parts = key.split(':').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 2 } ?: return
+            val (g, t) = parts
+            val group = p.currentTracks.groups.getOrNull(g)?.takeIf { it.type == type && t in 0 until it.length } ?: return
+            b.setTrackTypeDisabled(type, false).setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, t))
+            log("SBS: ${if (type == C.TRACK_TYPE_AUDIO) "audio" else "subtitles"} track $key")
+        }
+        p.trackSelectionParameters = b.build()
+    }
+
+    /**
+     * Film remote: adds the subtitle file [uri] (picked on the phone) to the playing film and shows
+     * it; it is kept with the film's resume position. Null when done, else why not, for the user.
+     */
+    fun loadSubtitles(uri: Uri): String? {
+        val p = player ?: return "No film is playing."
+        val film = playingUri ?: return "No film is playing."
+        val name = displayName(uri)
+        if (FilmTracks.subtitleMime(name) == null) return "XR Buddy reads .srt, .vtt and .ass subtitles, not $name."
+        runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val replaced = _recent.value.firstOrNull { it.uri == film }?.subtitleUri
+        saveRecent(_recent.value.map { if (it.uri == film) it.copy(subtitleUri = uri) else it })
+        if (replaced != null && replaced != uri) releaseSubtitle(replaced)
+        subtitleFile = name
+        selectSubtitleFile = true
+        // Re-preparing lists the tracks anew: the audio track picked on the remote would be lost.
+        keepAudio = p.currentTracks.groups.firstNotNullOfOrNull { g ->
+            if (g.type != C.TRACK_TYPE_AUDIO) null else (0 until g.length).firstOrNull(g::isTrackSelected)?.let(g::getTrackFormat)
+        }
+        val position = p.currentPosition
+        val playing = p.playWhenReady
+        p.setMediaItem(mediaItem(film, uri), position)
+        p.prepare()
+        p.playWhenReady = playing
+        log("SBS: subtitles from $name")
+        return null
     }
 
     /** The session restarted under a playing video and put Glasses Home on top; bring the player back. */
@@ -575,6 +691,12 @@ class SbsSession(private val app: XrBuddyApp) {
         publishPlaying()
         tickerJob?.cancel()
         tickerJob = scope.launch { while (isActive) { publishPlaying(); delay(500) } }
+        // The phone becomes the film remote (the trackpad shows it while a film plays), also when no
+        // session restart opened the trackpad for the switch to 3D SBS.
+        if (!remoteOpened && app.session.state.value is SessionManager.State.Active) {
+            remoteOpened = true
+            runCatching { app.session.openTrackpad() }.onFailure { log("SBS: could not open the film remote: $it") }
+        }
     }
 
     fun detachSurface(surface: Surface) { player?.clearVideoSurface(surface) }
@@ -632,6 +754,7 @@ class SbsSession(private val app: XrBuddyApp) {
         releaseWakeLock()
         savePosition()
         player?.release(); player = null; playingUri = null
+        _tracks.value = FilmTracks(); _cues.value = emptyList(); subtitleFile = null; selectSubtitleFile = false; keepAudio = null
         updateDepth()
         SbsPlayerActivity.current?.let { runCatching { it.finishAndRemoveTask() } }
         val target = revertTo
@@ -661,6 +784,7 @@ class SbsSession(private val app: XrBuddyApp) {
         if (revert && mode != null && _autoRevert.value && app.glasses.usbPresent.value) {
             _state.value = State.Restoring
             log("SBS: done; back to ${mode.label}")
+            app.session.holdTrackpadAfterFilm() // the switch back restarts the session: the phone stays on the SBS screen
             app.session.setDisplayMode(mode)
             scope.launch {
                 withTimeoutOrNull(45_000) { app.session.state.first { it is SessionManager.State.Active && it.desktop3d } }
@@ -672,6 +796,7 @@ class SbsSession(private val app: XrBuddyApp) {
         if (revert && target != null && _autoRevert.value && app.glasses.usbPresent.value) {
             _state.value = State.Restoring
             log("SBS: done; canvas back to ${target.label}")
+            app.session.holdTrackpadAfterFilm()
             app.glasses.setCanvas(target)
             scope.launch {
                 withTimeoutOrNull(45_000) { app.session.state.first { it is SessionManager.State.Active } }
@@ -679,6 +804,7 @@ class SbsSession(private val app: XrBuddyApp) {
                 _state.value = State.Idle
             }
         } else if (desktopSetting && restoreDesktopSettingNow()) {
+            app.session.holdTrackpadAfterFilm()
             // A 3D desktop is coming up in 3D SBS: no new film until it is there.
             _state.value = State.Restoring
             scope.launch {
@@ -739,6 +865,15 @@ class SbsSession(private val app: XrBuddyApp) {
     /** The setting itself, unless HUD or the 3D desktop was turned on during the film (the two never run together). */
     private fun restoreDesktopFlag() = app.session.updateSettings { if (it.hud || it.desktop3d) it else it.copy(desktop3d = true) }
 
+    /** The first track of [type] in [tracks] that [match]es: its key for [selectTrack], and whether it plays. */
+    private fun find(tracks: Tracks, type: Int, match: (androidx.media3.common.Format) -> Boolean): Pair<String, Boolean>? {
+        tracks.groups.forEachIndexed { g, group ->
+            if (group.type != type) return@forEachIndexed
+            for (t in 0 until group.length) if (match(group.getTrackFormat(t))) return "$g:$t" to group.isTrackSelected(t)
+        }
+        return null
+    }
+
     /** The glasses activity went away on its own (display vanished, task closed). */
     fun onPlayerActivityGone() {
         if (_state.value is State.Playing || _state.value is State.Preparing) {
@@ -756,11 +891,31 @@ class SbsSession(private val app: XrBuddyApp) {
             publishPlaying()
         }
         override fun onIsPlayingChanged(isPlaying: Boolean) = publishPlaying()
+        override fun onTracksChanged(tracks: Tracks) {
+            // The list always follows the player; a selection below changes the tracks again, and an
+            // already active one changes nothing, so neither may skip this.
+            _tracks.value = FilmTracks.of(tracks, subtitleFile)
+            // Only once the new list has its audio: re-preparing first reports an empty one.
+            keepAudio?.takeIf { tracks.containsType(C.TRACK_TYPE_AUDIO) }?.let { want ->
+                keepAudio = null
+                find(tracks, C.TRACK_TYPE_AUDIO) { it.language == want.language && it.channelCount == want.channelCount && it.label == want.label }
+                    ?.let { (key, selected) -> if (!selected) selectTrack(C.TRACK_TYPE_AUDIO, key) }
+            }
+            if (selectSubtitleFile) {
+                // A loaded file: show it, over any subtitle track the film marks as default.
+                find(tracks, C.TRACK_TYPE_TEXT) { it.label == subtitleFile }?.let { (key, selected) ->
+                    selectSubtitleFile = false
+                    if (!selected) selectTrack(C.TRACK_TYPE_TEXT, key)
+                }
+            }
+        }
+        override fun onCues(cueGroup: CueGroup) { _cues.value = cueGroup.cues }
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) {
+                // Back to the SBS screen (the remote goes with the film); the canvas follows autoRevert.
                 log("SBS: playback ended")
                 savePosition()
-                if (_autoRevert.value) stop() else player?.pause()
+                stop()
             }
         }
         override fun onPlayerError(error: PlaybackException) {
