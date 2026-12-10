@@ -87,8 +87,10 @@ import dev.nargarnd.xrbuddy.ui.theme.Xr
 import dev.nargarnd.xrbuddy.ui.theme.XrTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -156,6 +158,7 @@ class GlassesHomeActivity : ComponentActivity() {
                         lifecycleScope.launch(Dispatchers.IO) {
                             app.shell.service?.exec("am force-stop $pkg")
                             app.log.log("Closed $pkg")
+                            TaskLister.changed()
                         }
                     },
                     onMoonlight = {
@@ -188,6 +191,12 @@ class GlassesHomeActivity : ComponentActivity() {
         @Volatile var current: GlassesHomeActivity? = null
     }
 }
+
+/** Running apps are read again at least this often while Home is in front: #8. */
+private const val RUNNING_SAFETY_TICK_MS = 45_000L
+
+/** The second read after Home comes to the front, once a task that just finished is gone. */
+private const val RUNNING_SETTLE_MS = 1_500L
 
 private data class RunningEntry(val task: TaskLister.RunningTask, val label: String, val icon: ImageBitmap, val launch: ComponentName)
 
@@ -245,12 +254,27 @@ private fun HomeContent(
     val display by app.displays.display.collectAsState()
     val session by app.session.state.collectAsState()
     val settings by app.session.settings.collectAsState()
-    // Running apps on this display. Polling costs a system_server dump each time, so keep it slow and
-    // only while this screen is actually resumed (USB audio on the glasses is sensitive to load).
+    // Running apps on this display. Each read is an `am stack list` through the shell (~130 ms, a
+    // system_server dump), and while Home is in front the tasks change almost only through XR Buddy
+    // itself: read them when Home comes to the front, when XR Buddy launches or closes an app, and
+    // on a slow safety tick for an app that ends by itself. Never while Home is in the background.
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val running by produceState<List<RunningEntry>>(emptyList(), apps) {
         val exclude = PhoneProfile.notRunningApps(context)
+        val kicks = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        // On coming to the front, and again a moment later: an app that finished itself to show Home
+        // is still listed while Android destroys its activity, after Home is already resumed.
+        launch {
+            lifecycle.currentStateFlow.collectLatest {
+                if (it != androidx.lifecycle.Lifecycle.State.RESUMED) return@collectLatest
+                kicks.trySend(Unit)
+                delay(RUNNING_SETTLE_MS)
+                kicks.trySend(Unit)
+            }
+        }
+        launch { TaskLister.changes.collect { kicks.trySend(Unit) } }
         while (true) {
+            withTimeoutOrNull(RUNNING_SAFETY_TICK_MS) { kicks.receive() }
             val shell = app.shell.service
             val resumed = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
             if (shell != null && apps.isNotEmpty() && resumed) {
@@ -266,11 +290,10 @@ private fun HomeContent(
                                 pm.getApplicationIcon(t.packageName).toBitmap(128, 128).asImageBitmap()
                             }.getOrElse { apps.first().icon }
                             RunningEntry(t, label, icon, entry?.component ?: t.component)
-                        }
+                        }.also { if (dev.nargarnd.xrbuddy.BuildConfig.DEBUG) app.log.log("Home: running apps read: ${it.size} on display $displayId") }
                     }.getOrDefault(value)
                 }
             }
-            delay(8_000)
         }
     }
     val layoutStore = app.homeLayout
