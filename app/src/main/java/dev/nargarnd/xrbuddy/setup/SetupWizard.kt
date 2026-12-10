@@ -236,6 +236,7 @@ private fun StartStep(running: Boolean) {
             when (family) {
                 PhoneProfile.Family.Xiaomi -> "Settings › Additional settings › Developer options › Wireless debugging."
                 PhoneProfile.Family.Samsung -> "Settings › Developer options (at the bottom) › Wireless debugging."
+                PhoneProfile.Family.Honor -> "Settings › System & updates › Developer options › Wireless debugging."
                 else -> "Settings › System › Developer options › Wireless debugging."
             },
             "Open Developer options",

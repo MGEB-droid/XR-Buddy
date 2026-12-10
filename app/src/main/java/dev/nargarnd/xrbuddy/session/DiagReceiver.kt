@@ -53,6 +53,8 @@ class DiagReceiver : BroadcastReceiver() {
                 app.log.log(UsbInventory.endpoints(context, a[0].toInt(16), a.getOrNull(1)?.toInt(16) ?: 0))
             }
             "report" -> app.log.log(DeviceReport.build(app))
+            // Closes the phone maker's DisplayPort error tip if it has the focus.
+            "vendortip" -> kotlin.concurrent.thread(name = "diag-vendortip", isDaemon = true) { app.log.log("diag vendortip: ${app.vendorTip.check()}") }
             "sdklog" -> arg?.toIntOrNull()?.let { lvl -> app.session.updateSettings { it.copy(sdkLogLevel = lvl) } }
             "link" -> when (arg) {
                 "ondemand" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.OnDemand) }

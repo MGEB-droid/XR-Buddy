@@ -54,15 +54,15 @@ object SetupModel {
         Phone("Phone calls", "Answer or reject calls from the glasses while the phone is locked.", optional = true),
         Keys("Volume keys while locked", "Hold Volume Down to unlock, Volume Up to answer a call.", optional = true),
         Battery("No battery restrictions", "Keeps the session alive while the phone screen is off."),
-        Autostart("Autostart", "HyperOS / MIUI stop apps that aren't allowed to start by themselves."),
+        Autostart("Autostart", "HyperOS, MIUI and MagicOS stop apps that aren't allowed to start by themselves."),
     }
 
     /** Set by the app at start: whether this device can make phone calls (Wi-Fi tablets can't). */
     @Volatile var hasTelephony = true
 
-    /** Items that apply on this device: Autostart is Xiaomi only, phone calls need a phone. */
+    /** Items that apply on this device: Autostart on Xiaomi and Honor only, phone calls need a phone. */
     val items: List<Item> get() = Item.entries.filter {
-        (it != Item.Autostart || PhoneProfile.family == PhoneProfile.Family.Xiaomi) && (it != Item.Phone || hasTelephony)
+        (it != Item.Autostart || PhoneProfile.hasAutostartGate) && (it != Item.Phone || hasTelephony)
     }
 
     fun shizukuInstalled(context: Context): Boolean = !simulateNoShizuku && runCatching {
@@ -84,7 +84,7 @@ object SetupModel {
         Item.Autostart -> prefs(context).getBoolean(KEY_AUTOSTART, false)
     }
 
-    /** The user said they turned Autostart on in Xiaomi's Security app (Android can't tell us). */
+    /** The user said they turned Autostart on (Xiaomi's Security app, MagicOS "App launch"); Android can't tell us. */
     fun confirmAutostart(context: Context) = prefs(context).edit().putBoolean(KEY_AUTOSTART, true).apply()
 
     /** Shizuku ready and the two permissions nothing works without. */
@@ -115,7 +115,8 @@ object SetupModel {
                 "cmd deviceidle whitelist +$pkg",
                 "appops set $pkg RUN_ANY_IN_BACKGROUND allow",
             )
-            Item.Autostart -> listOf("appops set $pkg $MIUI_OP_AUTO_START allow")
+            // MagicOS keeps "App launch" in its own database, out of the shell's reach: the user confirms it.
+            Item.Autostart -> if (PhoneProfile.family == PhoneProfile.Family.Xiaomi) listOf("appops set $pkg $MIUI_OP_AUTO_START allow") else emptyList()
         }
         val todo = items.filter { !isOk(app, it) }
         withContext(Dispatchers.IO) {
@@ -124,7 +125,7 @@ object SetupModel {
                     val out = runCatching { service.exec(c) }.getOrElse { "failed: $it" }
                     app.log.log("Setup: $c -> ${out.trim().ifEmpty { "ok" }}")
                 }
-                if (item == Item.Autostart) {
+                if (item == Item.Autostart && PhoneProfile.family == PhoneProfile.Family.Xiaomi) {
                     val now = runCatching { service.exec("appops get $pkg $MIUI_OP_AUTO_START") }.getOrDefault("")
                     if ("allow" in now.lowercase()) confirmAutostart(app)
                 }
@@ -149,7 +150,11 @@ object SetupModel {
             Item.Keys -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             @Suppress("BatteryLife")
             Item.Battery -> Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri)
-            Item.Autostart -> Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))
+            Item.Autostart -> when (PhoneProfile.family) {
+                // MagicOS "App launch" list (Phone Manager), exported (checked on a Magic V3, Android 17); [open] falls back to app info.
+                PhoneProfile.Family.Honor -> Intent().setComponent(ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"))
+                else -> Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))
+            }
             Item.Notifications, Item.Phone -> null // runtime permissions: asked with the system dialog
         }
     }
