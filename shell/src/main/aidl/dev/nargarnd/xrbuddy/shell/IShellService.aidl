@@ -4,6 +4,7 @@
 package dev.nargarnd.xrbuddy.shell;
 
 import android.view.Surface;
+import android.view.SurfaceControl;
 
 interface IShellService {
     // Reserved transaction code used by the Shizuku server to stop the service.
@@ -54,6 +55,12 @@ interface IShellService {
 
     /** As createVirtualDisplay, asking for refreshRate (Hz) instead of the default 60. */
     int createVirtualDisplayAt(String name, int width, int height, int densityDpi, int flags, in Surface surface, float refreshRate) = 32;
+
+    /**
+     * A mirror of displayId's windows (IWindowManager.mirrorDisplay, READ_FRAME_BUFFER): a layer tree
+     * cloned from the display's, the same buffers, no composition of its own. Null if refused.
+     */
+    SurfaceControl mirrorDisplay(int displayId) = 33;
 
     /**
      * Grants packageName the permission for the USB device deviceName (UsbManager.grantPermission,

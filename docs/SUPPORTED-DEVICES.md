@@ -31,6 +31,14 @@ peek and lock mode work; the regression smoke test passes. The depth model takes
 ~34 ms (3D Game) on its GPU, and 45–48 ms (3D) on its NPU. DeX did not take over the glasses display. Pixel's desktop mode is
 untried.
 
+Also tested with the VITURE Beast: **Honor Magic V3** (foldable, MagicOS, Android 17). Its external
+display can't host apps, so sessions run on the work display. Guided setup (MagicOS paths, the App
+launch screen as the autostart step), session, Glasses Home, trackpad, Standard at 120 Hz and SBS work;
+the regression smoke test passes. MagicOS shows an "Easy Projection" connection-error tip when the
+DisplayPort link needs a second try on plug-in; XR Buddy closes it, as it takes the focus from the
+trackpad and has no setting. Lock mode powers off the panel in use (inner or outer); not yet tried
+on the device.
+
 ## Glasses
 
 | | VITURE Beast | Other VITURE (same SDK) | Other USB-C glasses (XREAL, RayNeo, Rokid, INMO…) |

@@ -127,13 +127,13 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
             val left = deadline - System.nanoTime()
             if (left <= 0) return null
             val r = replies.poll(left, TimeUnit.NANOSECONDS) ?: return null
-            if (r.msgId == msgId + REPLY || r.msgId == msgId) return r
+            if (r.msgId == msgId + REPLY || r.msgId == msgId) { answered(); return r }
         }
     }
 
     /** A getter: status byte, then a one-byte value. */
     private fun get(msgId: Int): Int {
-        val r = request(msgId) ?: return Viture.ERROR_NO_DATA
+        val r = request(msgId) ?: return noReply(msgId)
         if (r.payload.size < 2) return Viture.ERROR_DATA_PARSE
         return if (r.payload[0].toInt() == 0) r.payload[1].toInt() and 0xff else Viture.ERROR_DEVICE_REJECTED
     }
@@ -144,9 +144,27 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
      */
     private fun set(msgId: Int, payload: ByteArray, ackRequired: Boolean = true): Int {
         val r = request(msgId, payload, if (ackRequired) 1_000 else 400)
-            ?: return if (ackRequired) Viture.ERROR_NO_DATA else Viture.SUCCESS
+            ?: return if (ackRequired) noReply(msgId) else Viture.SUCCESS
         if (r.payload.isEmpty()) return Viture.SUCCESS
         return if (r.payload[0].toInt() == 0) Viture.SUCCESS else Viture.ERROR_DEVICE_REJECTED
+    }
+
+    /**
+     * A request the glasses left unanswered: logged, since every one stalls the worker for a second.
+     * Only the first of a run: a refresh sends about ten getters, and a link that stopped answering
+     * would push the rest of the log out. [answered] gives the count when replies come again.
+     */
+    private fun noReply(msgId: Int): Int {
+        if (unanswered++ == 0) log("hid: no reply to 0x%04X".format(msgId))
+        return Viture.ERROR_NO_DATA
+    }
+
+    /** Requests with no reply since the last one answered ([noReply]). */
+    @Volatile private var unanswered = 0
+
+    private fun answered() {
+        if (unanswered > 0) log("hid: replies again after $unanswered request(s) with no reply")
+        unanswered = 0
     }
 
     private fun b(v: Int) = byteArrayOf(v.toByte())

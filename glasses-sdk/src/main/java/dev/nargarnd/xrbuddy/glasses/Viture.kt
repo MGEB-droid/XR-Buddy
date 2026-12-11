@@ -59,6 +59,8 @@ object Viture {
         val i = code - 0x31
         return "${NATIVE_FAMILIES[i / 3]} @${NATIVE_RATES[i % 3]} Hz"
     }
+    /** Width in pixels the phone sees for a native display mode: 1920, or 3840 for SBS and UltraWide; -1 outside the range. */
+    fun nativeDisplayWidth(code: Int): Int = when (code) { in 0x31..0x36 -> 1920; in 0x37..0x42 -> 3840; else -> -1 }
     fun nativeDisplayRefresh(code: Int): Int = if (code in 0x31..0x42) NATIVE_RATES[(code - 0x31) % 3] else -1
     fun isSbs(code: Int) = code in 0x37..0x3C
     fun isUltraWide(code: Int) = code in 0x3D..0x42

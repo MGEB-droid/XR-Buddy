@@ -26,6 +26,8 @@ class XrBuddyApp : Application() {
     lateinit var glassesStore: GlassesDisplayStore
     private val appScope = kotlinx.coroutines.MainScope()
     lateinit var displays: GlassesDisplayMonitor
+    /** Closes the phone maker's DisplayPort error tip on plug-in. */
+    lateinit var vendorTip: dev.nargarnd.xrbuddy.session.VendorTip
     lateinit var session: SessionManager
     lateinit var presets: dev.nargarnd.xrbuddy.ui.PresetStore
     lateinit var sbs: dev.nargarnd.xrbuddy.media.SbsSession
@@ -61,6 +63,8 @@ class XrBuddyApp : Application() {
             }
         }
         vitureGlasses.attach()
+        vendorTip = dev.nargarnd.xrbuddy.session.VendorTip(shell, appScope, log::log)
+        appScope.launch { vitureGlasses.usbPresent.collect { if (it) vendorTip.watch() } }
         // A dialog asked for before the shell was ready: grant through the shell once it is.
         appScope.launch {
             shell.state.collect { if (it is ShellClient.State.Ready && vitureGlasses.permissionPending) vitureGlasses.askPermissionAgain() }
@@ -69,6 +73,10 @@ class XrBuddyApp : Application() {
         // Which display is the glasses depends on VITURE being on USB and on the user's answers.
         appScope.launch {
             combine(vitureGlasses.usbPresent, glassesStore.accepted, glassesStore.rejected) { _, _, _ -> }.collect { displays.refresh() }
+        }
+        // The display's width keeps a stale mode read back from the glasses from being trusted.
+        vitureGlasses.displayShown = {
+            displays.display.value?.takeIf { it.viture }?.let { GlassesController.Shown(it.width, it.refreshRate) }
         }
         glasses = GlassesSelector(vitureGlasses, displays, glassesStore, appScope, log::log)
         session = SessionManager(this, shell, displays, glasses, vitureGlasses, sibling, log::log).also { it.start() }
