@@ -26,6 +26,8 @@ class XrBuddyApp : Application() {
     lateinit var glassesStore: GlassesDisplayStore
     private val appScope = kotlinx.coroutines.MainScope()
     lateinit var displays: GlassesDisplayMonitor
+    /** Closes the phone maker's DisplayPort error tip on plug-in. */
+    lateinit var vendorTip: dev.nargarnd.xrbuddy.session.VendorTip
     lateinit var session: SessionManager
     lateinit var presets: dev.nargarnd.xrbuddy.ui.PresetStore
     lateinit var sbs: dev.nargarnd.xrbuddy.media.SbsSession
@@ -51,6 +53,8 @@ class XrBuddyApp : Application() {
         val vitureGlasses = GlassesController(this, log::log)
         vitureGlasses.linkAllowed = { (::session.isInitialized && session.holdsGlasses) || !sibling.mayHoldGlasses() }
         vitureGlasses.attach()
+        vendorTip = dev.nargarnd.xrbuddy.session.VendorTip(shell, appScope, log::log)
+        appScope.launch { vitureGlasses.usbPresent.collect { if (it) vendorTip.watch() } }
         displays = GlassesDisplayMonitor(this, glassesStore, { vitureGlasses.usbPresent.value }, log::log).also { it.start() }
         // Which display is the glasses depends on VITURE being on USB and on the user's answers.
         appScope.launch {

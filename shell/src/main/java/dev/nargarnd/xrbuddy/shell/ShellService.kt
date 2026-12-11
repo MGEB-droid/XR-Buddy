@@ -274,12 +274,31 @@ class ShellService : IShellService.Stub {
         displayControlClass().getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
             .invoke(null, id) as IBinder
 
-    /** The phone panel's physical id; it does not change while the system runs. */
-    private var internalDisplayId: Long? = null
+    /**
+     * The phone panel's physical id. A foldable (Honor Magic V3) has two internal panels and shows
+     * Android's default display on the one in use, which changes on fold: so the panel is looked up
+     * on every call, as the one behind display 0, and only falls back to the first Internal
+     * SurfaceFlinger display (one-panel phones, or when the lookup fails).
+     */
+    private fun internalPhysicalDisplayId(): Long =
+        activePanelPhysicalId() ?: fallbackInternalId ?: findInternalPhysicalDisplayId().also { fallbackInternalId = it }
+
+    private var fallbackInternalId: Long? = null
+
+    /** The panel that was powered off, so power-on reaches the same one even after a fold. */
+    @Volatile private var poweredOffPanel: Long? = null
+
+    /** Physical id of the panel behind logical display 0, through DisplayManagerGlobal; null if it can't tell. */
+    private fun activePanelPhysicalId(): Long? = runCatching {
+        val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
+        val dmg = dmgClass.getMethod("getInstance").invoke(null)
+        val info = HiddenApiBypass.invoke(dmgClass, dmg, "getDisplayInfo", 0) ?: return null
+        val address = info.javaClass.getField("address").get(info) ?: return null
+        if (address.javaClass.simpleName != "Physical") return null
+        HiddenApiBypass.invoke(address.javaClass, address, "getPhysicalDisplayId") as Long
+    }.onFailure { Log.w(TAG, "active panel lookup failed, using the first internal display", it) }.getOrNull()
 
     /** Internal panel = the SurfaceFlinger display whose connectionType is Internal. */
-    private fun internalPhysicalDisplayId(): Long = internalDisplayId ?: findInternalPhysicalDisplayId().also { internalDisplayId = it }
-
     private fun findInternalPhysicalDisplayId(): Long {
         val dump = exec("dumpsys SurfaceFlinger --displays")
         val re = Regex("""Display (\d+)[\s\S]*?connectionType=(\w+)""")
@@ -290,10 +309,12 @@ class ShellService : IShellService.Stub {
 
     override fun setInternalDisplayPower(on: Boolean): Boolean {
         return try {
-            val token = physicalDisplayToken(internalPhysicalDisplayId())
+            val id = if (on) poweredOffPanel ?: internalPhysicalDisplayId() else internalPhysicalDisplayId()
+            val token = physicalDisplayToken(id)
             val mode = if (on) POWER_MODE_NORMAL else POWER_MODE_OFF
             HiddenApiBypass.invoke(SurfaceControl::class.java, null, "setDisplayPowerMode", token, mode)
-            Log.i(TAG, "setDisplayPowerMode($mode) ok")
+            poweredOffPanel = if (on) null else id
+            Log.i(TAG, "setDisplayPowerMode($mode) ok on panel $id")
             true
         } catch (t: Throwable) {
             Log.e(TAG, "setInternalDisplayPower failed", t)

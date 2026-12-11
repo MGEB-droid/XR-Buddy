@@ -79,6 +79,12 @@ class TrackpadActivity : ComponentActivity() {
 
     private val app by lazy { XrBuddyApp.from(this) }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // A phone maker tip may have taken the focus (see VendorTip).
+        if (!hasFocus) app.vendorTip.checkSoon()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (display.displayId != android.view.Display.DEFAULT_DISPLAY) {
