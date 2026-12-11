@@ -21,15 +21,20 @@ class VendorTip(private val shell: ShellClient, private val scope: CoroutineScop
     /** Looks once; returns what it did, for the log and the diag check. */
     fun check(): String {
         val service = shell.service ?: return "shell not ready"
-        val focus = runCatching { service.exec(FOCUS_COMMAND) }.getOrElse { return "failed: $it" }
-        val tip = tipFocused(focus) ?: return "no tip"
-        runCatching { service.exec(BACK_COMMAND) }.onFailure { return "failed to close $tip: $it" }
+        val out = runCatching { service.exec(CLOSE_COMMAND) }.getOrElse { return "failed: $it" }
+        if (out.lineSequence().none { it.trim() == BACK_SENT }) return "no tip"
+        val tip = tipFocused(out) ?: TIPS.joinToString("/")
         val after = runCatching { service.exec(FOCUS_COMMAND) }.getOrDefault("")
         return if (tipFocused(after) == null) "closed $tip" else "closed $tip, still shown"
     }
 
-    /** Looks [times] times, [everyMs] apart: the tip comes some seconds after the plug-in. */
+    /**
+     * Looks [times] times, [everyMs] apart: the tip comes some seconds after the plug-in. Only on
+     * phones that have the tip ([PhoneProfile.hasProjectionTip]): each look dumps the window manager's
+     * state, which takes its lock (25-37 ms on a POCO F8 Ultra).
+     */
     fun watch(times: Int = WATCH_TIMES, everyMs: Long = WATCH_EVERY_MS) {
+        if (!PhoneProfile.hasProjectionTip) return
         watch?.cancel()
         watch = scope.launch(Dispatchers.IO) {
             repeat(times) {
@@ -40,8 +45,9 @@ class VendorTip(private val shell: ShellClient, private val scope: CoroutineScop
         }
     }
 
-    /** Checks soon, after the trackpad lost the focus to a window that may be the tip. */
+    /** Checks soon, after the trackpad lost the focus to a window that may be the tip ([watch]). */
     fun checkSoon() {
+        if (!PhoneProfile.hasProjectionTip) return
         scope.launch(Dispatchers.IO) {
             delay(SETTLE_MS)
             val r = check()
@@ -53,8 +59,19 @@ class VendorTip(private val shell: ShellClient, private val scope: CoroutineScop
         /** The phone maker tips this closes, by window title. */
         val TIPS = listOf("ShowDpLinkErrorTipDialog")
         const val FOCUS_COMMAND = "dumpsys window | grep mCurrentFocus="
-        /** Back on the phone display, where these tips are shown and have the focus. */
-        const val BACK_COMMAND = "input -d 0 keyevent 4"
+
+        /** Printed by [CLOSE_COMMAND] when it sent Back. */
+        const val BACK_SENT = "back-sent"
+
+        /**
+         * Back on the phone display (where these tips are shown) only while one of [TIPS] has the
+         * focus, in one shell command: two `exec` calls left time for the user to close the tip
+         * first, and Back then went to the window that had the focus next. Prints [BACK_SENT] and the
+         * focus lines when it sent Back, nothing otherwise.
+         */
+        val CLOSE_COMMAND = "f=\$($FOCUS_COMMAND); case \"\$f\" in " +
+            TIPS.joinToString("|") { "*\" $it}\"*" } +
+            ") input -d 0 keyevent 4; echo $BACK_SENT; echo \"\$f\";; esac"
         const val WATCH_TIMES = 15
         const val WATCH_EVERY_MS = 2000L
         const val SETTLE_MS = 300L

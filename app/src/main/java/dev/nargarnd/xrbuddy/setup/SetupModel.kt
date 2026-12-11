@@ -166,6 +166,16 @@ object SetupModel {
     fun keysWhere(context: Context): String =
         "In Accessibility, open ${PhoneProfile.accessibilityAppsSection} › ${context.getString(dev.nargarnd.xrbuddy.R.string.key_service_label)}."
 
+    /**
+     * What to set on the screen the Autostart step opens, where the shell can't set it, or null.
+     * MagicOS: "App launch" left on automatic freezes the app about 2 s after it leaves the screen
+     * ([PhoneProfile.hasAutostartGate]).
+     */
+    val autostartWhat: String? get() = when (PhoneProfile.family) {
+        PhoneProfile.Family.Honor -> "In App launch, set XR Buddy to Manage manually, with all three switches on: Auto-launch, Secondary launch and Run in background."
+        else -> null
+    }
+
     fun appInfoIntent(context: Context) =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
 

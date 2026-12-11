@@ -407,6 +407,8 @@ private fun ItemRow(item: Item, ok: Boolean, showManual: Boolean, last: Boolean,
                 Text(item.why, color = Xr.TextDim, fontSize = 13.sp, lineHeight = 18.sp)
                 // Settings opens at the top of Accessibility: say the rest of the way.
                 if (showManual && item == Item.Keys) Text(SetupModel.keysWhere(LocalContext.current), color = Xr.TextDim, fontSize = 13.sp, lineHeight = 18.sp)
+                // The shell can't set MagicOS "App launch": say what to set there.
+                if (showManual && item == Item.Autostart) SetupModel.autostartWhat?.let { Text(it, color = Xr.TextDim, fontSize = 13.sp, lineHeight = 18.sp) }
             }
             if (showManual) {
                 Spacer(Modifier.width(10.dp))

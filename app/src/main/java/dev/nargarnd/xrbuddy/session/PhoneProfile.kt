@@ -42,6 +42,12 @@ object PhoneProfile {
      */
     val accessibilityAppsSection: String get() = if (family == Family.Samsung) "Installed apps" else "Downloaded apps"
 
+    /**
+     * The phone maker shows a DisplayPort "connection error" tip on plug-in that takes the focus
+     * ([VendorTip]): Honor's "Easy Projection" dialog. Elsewhere nothing looks for it.
+     */
+    val hasProjectionTip get() = family == Family.Honor
+
     /** Xiaomi's Recents screen can be opened on the glasses (an opt-in experiment). */
     val hasXiaomiRecents get() = family == Family.Xiaomi
 
