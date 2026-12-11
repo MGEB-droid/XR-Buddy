@@ -93,6 +93,36 @@ class VitureProtocolTest {
         assertTrue(fits(-1, 3840, 60f))
     }
 
+    /** Which mode counts when the read-back does not fit the display, and when it is stale. */
+    @Test fun trustedModeAndStaleness() {
+        val std120 = Viture.NATIVE_DISPLAY_1920_1200_120
+        val std60 = Viture.NATIVE_DISPLAY_1920_1200_60
+        val sbs = Viture.NATIVE_DISPLAY_3D_SBS_3840_1200_60
+        val trusted = { read: Int, preferred: Int, shown: GlassesController.Shown? -> GlassesController.trustedMode(read, preferred, shown) }
+        val wide60 = GlassesController.Shown(3840, 60f)
+        val std60Shown = GlassesController.Shown(1920, 60f)
+        val std120Shown = GlassesController.Shown(1920, 120f)
+        // The read-back fits: it counts.
+        assertEquals(std120, trusted(std120, std60, std120Shown))
+        // It doesn't fit and the mode last sent does: the mode last sent counts.
+        assertEquals(sbs, trusted(std120, sbs, wide60))
+        // Neither fits: the read-back stays (the case that sends another code of the canvas first).
+        assertEquals(std120, trusted(std120, std120, std60Shown))
+        // No display to check against: the read-back.
+        assertEquals(std120, trusted(std120, sbs, null))
+
+        // Stale: the glasses report the mode to keep, the display shows another.
+        assertTrue(GlassesController.isStale(std120, std120, std60Shown))
+        assertTrue(GlassesController.isStale(std120, std120, wide60))
+        assertFalse(GlassesController.isStale(std120, std120, std120Shown))
+        assertFalse(GlassesController.isStale(std120, std120, null))
+        // Another mode than the one to keep is sent anyway, without the detour.
+        assertFalse(GlassesController.isStale(std60, std120, std120Shown))
+        // A read-back replaced by trustedMode fits the display, so it is never stale.
+        val current = trusted(std120, sbs, wide60)
+        assertFalse(GlassesController.isStale(current, sbs, wide60))
+    }
+
     /** The code sent first when the glasses ignore a mode they believe they are in. */
     @Test fun siblingIsAnotherCodeOfTheSameCanvas() {
         assertEquals(Viture.NATIVE_DISPLAY_1920_1200_60, Canvas.Standard.sibling(Viture.NATIVE_DISPLAY_1920_1200_120))

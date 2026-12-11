@@ -127,7 +127,7 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
             val left = deadline - System.nanoTime()
             if (left <= 0) return null
             val r = replies.poll(left, TimeUnit.NANOSECONDS) ?: return null
-            if (r.msgId == msgId + REPLY || r.msgId == msgId) return r
+            if (r.msgId == msgId + REPLY || r.msgId == msgId) { answered(); return r }
         }
     }
 
@@ -149,10 +149,22 @@ class HidLink(private val log: (String) -> Unit) : VitureLink {
         return if (r.payload[0].toInt() == 0) Viture.SUCCESS else Viture.ERROR_DEVICE_REJECTED
     }
 
-    /** A request the glasses left unanswered: logged, since every one stalls the worker for a second. */
+    /**
+     * A request the glasses left unanswered: logged, since every one stalls the worker for a second.
+     * Only the first of a run: a refresh sends about ten getters, and a link that stopped answering
+     * would push the rest of the log out. [answered] gives the count when replies come again.
+     */
     private fun noReply(msgId: Int): Int {
-        log("hid: no reply to 0x%04X".format(msgId))
+        if (unanswered++ == 0) log("hid: no reply to 0x%04X".format(msgId))
         return Viture.ERROR_NO_DATA
+    }
+
+    /** Requests with no reply since the last one answered ([noReply]). */
+    @Volatile private var unanswered = 0
+
+    private fun answered() {
+        if (unanswered > 0) log("hid: replies again after $unanswered request(s) with no reply")
+        unanswered = 0
     }
 
     private fun b(v: Int) = byteArrayOf(v.toByte())

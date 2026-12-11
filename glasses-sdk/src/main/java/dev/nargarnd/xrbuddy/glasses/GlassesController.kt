@@ -166,12 +166,22 @@ class GlassesController(
     @Volatile var displayShown: () -> Shown? = { null }
 
     /**
-     * The display mode, from the glasses but checked against the phone's display: a Standard code
-     * on a display 3840 wide (or the other way round) is not true; then the mode last sent counts, if
-     * it fits the display. Worker thread only.
+     * Whether the read-back is checked against [displayShown]: only on the model where the stale
+     * read-back was seen (the Beast). It offers one display mode at a time, so the phone always shows
+     * the mode the glasses are in; a model that offers several (60 Hz for a 120 Hz code) would fail
+     * the check with a true read-back, and every link opened would re-plug the display twice.
      */
-    private fun readDisplayMode(read: Int = link.nativeGetDisplayMode(), shown: Shown? = displayShown()): Int {
-        if (shown == null || fitsDisplay(read, shown) || !fitsDisplay(preferredDisplayMode, shown)) return read
+    @Volatile private var checkReadBack = false
+
+    /** [displayShown] where the read-back is checked ([checkReadBack]), else null: no check. */
+    private fun shownForCheck(): Shown? = if (checkReadBack) displayShown() else null
+
+    /**
+     * The display mode, from the glasses but checked against the phone's display ([trustedMode]).
+     * Worker thread only.
+     */
+    private fun readDisplayMode(read: Int = link.nativeGetDisplayMode(), shown: Shown? = shownForCheck()): Int {
+        if (trustedMode(read, preferredDisplayMode, shown) == read) return read
         if (read != lastImplausibleRead) {
             log("glasses report ${Viture.nativeDisplayModeName(read)} on a display $shown; " +
                 "taking ${Viture.nativeDisplayModeName(preferredDisplayMode)}")
@@ -288,6 +298,15 @@ class GlassesController(
         if (releaseWhenIdle) worker.postDelayed(idleRelease, IDLE_RELEASE_MS)
     }
 
+    /**
+     * Drops the queued actions (the link will not open for them) and the canvas asked for: its
+     * command was among them, and [currentCanvas] must not give it until [CANVAS_ASKED_MS] runs out.
+     */
+    private fun dropPending() {
+        synchronized(pendingActions) { pendingActions.clear() }
+        asked = null
+    }
+
     private fun drainPending() {
         val actions = synchronized(pendingActions) { val l = pendingActions.toList(); pendingActions.clear(); l }
         actions.forEach { it() }
@@ -390,7 +409,7 @@ class GlassesController(
         if (!linkAllowed()) {
             if (!refusedLogged) log("connect: the glasses are in use by another XR Buddy build; not opening the link")
             refusedLogged = true
-            synchronized(pendingActions) { pendingActions.clear() }
+            dropPending()
             return
         }
         refusedLogged = false
@@ -459,7 +478,7 @@ class GlassesController(
             // asked, and its hand-over (closeIfRefusedAndWait) runs on this thread too.
             if (!linkAllowed()) {
                 log("connect: the glasses are in use by another XR Buddy build; not opening the link")
-                synchronized(pendingActions) { pendingActions.clear() }
+                dropPending()
                 _state.update { it.copy(phase = Phase.Disconnected) }
                 return@post
             }
@@ -469,6 +488,7 @@ class GlassesController(
                 connection = conn
                 nudged = false
                 val pid = device.productId
+                checkReadBack = VitureModel.of(pid)?.name == "Beast"
                 link = chooseLink(pid)
                 link.stateListener = ::onDeviceState
                 link.open(device, conn)
@@ -524,7 +544,7 @@ class GlassesController(
             try {
                 if (_state.value.phase != Phase.Disconnected && !linkAllowed()) {
                     pendingPermissionFor = null
-                    synchronized(pendingActions) { pendingActions.clear() }
+                    dropPending()
                     teardownLocked()
                     _state.value = State()
                     closed = true
@@ -611,7 +631,7 @@ class GlassesController(
             // The raw read-back: the plausibility check in [readDisplayMode] leans on the mode last sent,
             // and that is not where a new canvas stands; a code that does not fit the display is sent.
             val now = link.nativeGetDisplayMode()
-            if (Canvas.of(now) == canvas && fitsDisplay(now, displayShown())) {
+            if (Canvas.of(now) == canvas && fitsDisplay(now, shownForCheck())) {
                 log("Glasses canvas -> ${canvas.label}: already there")
                 // They may have got there on their own (their buttons, a command taken late): this is
                 // now the mode to keep, as if it had been sent, or the next session start reverts it.
@@ -679,10 +699,9 @@ class GlassesController(
         // is only true once that switch has settled, and sending the mode again before would be lost.
         awaitModeSettled()
         val read = link.nativeGetDisplayMode()
-        val shown = displayShown()
+        val shown = shownForCheck()
         val currentMode = readDisplayMode(read, shown)
-        // The glasses report the mode to keep, but the display shows another: they believe they are there.
-        val stale = currentMode == preferredDisplayMode && !fitsDisplay(currentMode, shown)
+        val stale = isStale(currentMode, preferredDisplayMode, shown)
         if (probing) {
             log("standard mode: display-mode probe in progress, leaving ${Viture.nativeDisplayModeName(currentMode)} alone")
         } else if (currentMode != preferredDisplayMode || (stale && !nudged)) {
@@ -962,6 +981,21 @@ class GlassesController(
             val rateFits = shown.hz <= 0f || hz < 0 || kotlin.math.abs(shown.hz - hz) < 10f
             return widthFits && rateFits
         }
+
+        /**
+         * The mode that counts when the glasses read back [read], [preferred] is the mode last sent and
+         * the phone shows [shown]: [read], unless it does not fit the display while [preferred] does.
+         * When neither fits, [read] stays (and [isStale] decides whether to send the mode again).
+         */
+        fun trustedMode(read: Int, preferred: Int, shown: Shown?): Int =
+            if (shown == null || fitsDisplay(read, shown) || !fitsDisplay(preferred, shown)) read else preferred
+
+        /**
+         * The glasses report [preferred] (or it was taken as true by [trustedMode]) while the display
+         * shows something else: they believe they are there, and ignore the mode sent again.
+         */
+        fun isStale(current: Int, preferred: Int, shown: Shown?): Boolean =
+            current == preferred && !fitsDisplay(current, shown)
 
         private const val ACTION_USB_PERMISSION = "dev.nargarnd.xrbuddy.USB_PERMISSION"
         private const val IDLE_RELEASE_MS = 15_000L
