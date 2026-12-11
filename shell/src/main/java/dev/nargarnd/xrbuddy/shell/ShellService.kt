@@ -377,7 +377,14 @@ class ShellService : IShellService.Stub {
         "failed: ${cause.javaClass.simpleName}: ${cause.message}"
     }
 
-    /** Runs [block] with ActivityThread.isSystem() false; one at a time, the flag restored after. */
+    /**
+     * Runs [block] with ActivityThread.isSystem() false; one at a time, the flag restored after.
+     * `mSystemThread` belongs to the whole process, not to this thread: while [block] runs, every other
+     * binder thread of this service (a createVirtualDisplay, an exec) also sees isSystem() false.
+     * [SYSTEM_FLAG_LOCK] only keeps two of these blocks apart, so keep [block] short (a few ms).
+     * A later Android may drop the private field: the caller's catch then answers
+     * `failed: NoSuchFieldException`, and the app falls back to the system dialog.
+     */
     private fun <T> asAppThread(block: () -> T): T = synchronized(SYSTEM_FLAG_LOCK) {
         val cls = Class.forName("android.app.ActivityThread")
         val thread = cls.getMethod("currentActivityThread").invoke(null) ?: return block()

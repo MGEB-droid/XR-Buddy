@@ -51,7 +51,15 @@ class XrBuddyApp : Application() {
         val vitureGlasses = GlassesController(this, log::log)
         vitureGlasses.linkAllowed = { (::session.isInitialized && session.holdsGlasses) || !sibling.mayHoldGlasses() }
         // The shell grants the USB permission, so no system dialog can hide behind the trackpad.
-        vitureGlasses.grantPermission = { d -> shell.service?.grantUsbPermission(d.deviceName, packageName) }
+        vitureGlasses.grantPermission = { d -> shell.call("USB permission through the shell") { it.grantUsbPermission(d.deviceName, packageName) } }
+        vitureGlasses.shellComing = {
+            when (shell.state.value) {
+                is ShellClient.State.Binding -> true
+                // At the app's start Shizuku's binder comes a moment after the glasses are seen.
+                is ShellClient.State.Unavailable -> android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime() < 3_000
+                else -> false
+            }
+        }
         vitureGlasses.attach()
         // A dialog asked for before the shell was ready: grant through the shell once it is.
         appScope.launch {
