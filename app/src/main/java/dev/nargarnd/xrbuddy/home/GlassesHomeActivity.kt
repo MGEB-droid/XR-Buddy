@@ -156,8 +156,7 @@ class GlassesHomeActivity : ComponentActivity() {
                     },
                     onClose = { pkg ->
                         lifecycleScope.launch(Dispatchers.IO) {
-                            app.shell.service?.exec("am force-stop $pkg")
-                            app.log.log("Closed $pkg")
+                            app.shell.call("Could not close $pkg") { it.exec("am force-stop $pkg") }?.let { app.log.log("Closed $pkg") }
                             TaskLister.changed()
                         }
                     },
