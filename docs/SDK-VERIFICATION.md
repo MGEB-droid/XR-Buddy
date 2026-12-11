@@ -61,7 +61,13 @@ default, leaves no layer to compose; keep is the old behaviour; hide also frees 
 shows the next move later), `density:<dpi>` and
 `letterbox[:on|off|reset]` (Settings › Density and "Letterbox portrait-only apps", applied at the next
 session start; `letterbox` alone says what Android did with that setting on the glasses display and
-the work display, and `reset` makes the next session check again).
+the work display, and `reset` makes the next session check again),
+`picture[:auto|composed|mirror]` (Settings › Glasses picture, see [BUILDING.md](BUILDING.md): sets the
+path, live between the work display and its mirror, else with a session restart, and the
+`Glasses picture:` line that follows gives the result; alone it logs the path, whether apps run on the
+glasses display, and what the mirror did: `on, display N mirrored`, `off`, or why it was refused and
+the composed picture kept. After a refusal, later starts skip the mirror until the app starts again or
+a glasses picture is chosen).
 
 ## Outcome (2026-10-29, driven over adb)
 

@@ -5,11 +5,13 @@ import android.graphics.PixelFormat
 import android.util.Size
 import android.view.Display
 import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import dev.nargarnd.xrbuddy.media.StereoView
+import dev.nargarnd.xrbuddy.session.PicturePath
 
 /**
  * The glasses side of the work display on Android 17+, where the glasses display can't host tasks
@@ -20,6 +22,9 @@ import dev.nargarnd.xrbuddy.media.StereoView
  *  - [plain]: a SurfaceView the virtual display renders into directly (Standard canvas, SBS player),
  *    no copy at all;
  *  - otherwise a [StereoView] (3D desktop, 3D Game, HUD), as in [Desktop3DActivity].
+ *
+ * A plain view can also show a mirror of the work display's windows on top ([setMirror]): the
+ * glasses then compose the apps' own layers, without the virtual display's composition first.
  *
  * Touchable on purpose: Android caps non-touchable overlays at 80 % opacity. Input reaches the
  * virtual display through the pointer, not through this window.
@@ -71,9 +76,61 @@ class RendererOverlay(
         shown = true
     }
 
+    /** The work display's mirror on top of the plain view, or null. Main thread. */
+    private var mirror: SurfaceControl? = null
+
+    /**
+     * An opaque black layer between the plain view and the mirror. Where no window of the work display
+     * draws (or one is translucent), the mirror is see-through, and the composed picture below, a frame
+     * or more behind, would show through as a ghost; the backdrop hides it, and lets SurfaceFlinger
+     * skip the composed picture as fully covered.
+     */
+    private var backdrop: SurfaceControl? = null
+
+    /**
+     * Shows [sc], a mirror of the work display ([Desktop3D.setMirror]) of size [work], on top of the
+     * plain view. Null takes it away. False if it couldn't be attached. Main thread.
+     */
+    fun setMirror(sc: SurfaceControl?, work: Size): Boolean {
+        val t = SurfaceControl.Transaction()
+        mirror?.let { t.reparent(it, null) }
+        backdrop?.let { t.reparent(it, null) }
+        runCatching { t.apply() }
+        mirror?.release(); backdrop?.release()
+        mirror = null; backdrop = null
+        if (sc == null) return true
+        val root = view.rootSurfaceControl
+        val attach = if (shown && plain && root != null) root.buildReparentTransaction(sc) else null
+        if (attach == null) { sc.release(); return false }
+        val (sx, sy) = PicturePath.mirrorScale(view.width, view.height, work.width, work.height)
+        val black = blackLayer()
+        if (black != null) {
+            root!!.buildReparentTransaction(black)?.let { attach.merge(it) }
+            attach.setLayer(black, Int.MAX_VALUE - 1).setPosition(black, 0f, 0f)
+                .setScale(black, view.width.coerceAtLeast(1).toFloat(), view.height.coerceAtLeast(1).toFloat())
+        }
+        attach.setLayer(sc, Int.MAX_VALUE).setPosition(sc, 0f, 0f).setScale(sc, sx, sy).apply()
+        mirror = sc
+        backdrop = black
+        return true
+    }
+
+    /** A 1x1 opaque black buffer layer, scaled to the window by [setMirror]; null if it can't be made. */
+    private fun blackLayer(): SurfaceControl? = runCatching {
+        val sc = SurfaceControl.Builder().setName("XR Buddy mirror backdrop").setBufferSize(1, 1).setOpaque(true).build()
+        val surface = Surface(sc)
+        try {
+            surface.lockCanvas(null).also { it.drawColor(android.graphics.Color.BLACK); surface.unlockCanvasAndPost(it) }
+        } finally {
+            surface.release()
+        }
+        sc
+    }.getOrNull()
+
     /** Removes the window; [onGone] is not called for a removal asked for here. */
     fun hide() {
         if (!shown) return
+        setMirror(null, bufferSize)
         shown = false
         stereo?.release()
         runCatching { wm.removeViewImmediate(view) }
