@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.map
@@ -728,13 +729,47 @@ class SessionManager(
         }
         // Glasses plugged in before Shizuku was running (first run: the guided setup starts it): the
         // auto-start failed then; try once more each time Shizuku becomes ready.
+        //
+        // The shell service's process can also die under a session and be bound again (ShellClient).
+        // What the session got from the old service is gone with it (the work display belongs to that
+        // process), so an active session starts again on the new one. The rules: [ShellReady].
         scope.launch {
-            shell.state.map { it is ShellClient.State.Ready }.distinctUntilChanged().collect { ready ->
-                val info = displays.display.value
-                val current = _state.value
-                if (ready && info != null && (current is State.Idle || current is State.Error) && _settings.value.autoStart && mayAutoStart()) {
-                    log("Shizuku ready with the glasses already plugged in; starting the session")
-                    startSession(info)
+            var before = ShellReady.Before.Start
+            var lastService: android.os.IBinder? = null
+            shell.state.filter { it !is ShellClient.State.Binding }.collect { now ->
+                val was = before
+                before = when (now) {
+                    is ShellClient.State.Ready -> ShellReady.Before.Ready
+                    is ShellClient.State.Failed -> ShellReady.Before.Failed
+                    else -> ShellReady.Before.NoShizuku
+                }
+                if (now !is ShellClient.State.Ready) return@collect
+                val service = now.service.asBinder()
+                val same = service === lastService
+                lastService = service
+                if (was == ShellReady.Before.Ready && same) return@collect
+                // A start or stop under way may have the old service: judge the session as it leaves it.
+                sessionMutex.withLock { }
+                val info = displays.display.value ?: return@collect
+                val session = when (_state.value) {
+                    is State.Active -> ShellReady.Session.Active
+                    is State.Idle -> ShellReady.Session.Idle
+                    is State.Error -> ShellReady.Session.Error
+                    else -> ShellReady.Session.Other
+                }
+                val action = ShellReady.action(was, same, sessionShell === service, session)
+                log("Shell service ready: ${action.name.lowercase()} (before: ${was.name.lowercase()}, session: ${session.name.lowercase()})")
+                when (action) {
+                    ShellReady.Action.Restart -> {
+                        log("The shell service was started again; restarting the session")
+                        restartNow()
+                    }
+                    ShellReady.Action.AutoStart -> if (_settings.value.autoStart && mayAutoStart()) {
+                        log(if (was == ShellReady.Before.Ready || was == ShellReady.Before.Failed) "The shell service is back; starting the session"
+                            else "Shizuku ready with the glasses already plugged in; starting the session")
+                        startSession(info)
+                    }
+                    ShellReady.Action.Nothing -> Unit
                 }
             }
         }
@@ -745,7 +780,7 @@ class SessionManager(
                     _state.value is State.Idle && d == null
                 ) {
                     log("Found stale display journal; restoring")
-                    withContext(Dispatchers.IO) { displayConfig.restore(s.service) }
+                    withContext(Dispatchers.IO) { shell.call("Stale display journal not restored") { displayConfig.restore(it) } }
                 }
             }
         }
@@ -1100,7 +1135,7 @@ class SessionManager(
     fun showRecents() {
         val id = (_state.value as? State.Active)?.workDisplayId ?: return
         if (_settings.value.useXiaomiRecents && PhoneProfile.hasXiaomiRecents) {
-            scope.launch(Dispatchers.IO) { shell.service?.let { launcher.launchXiaomiRecents(it, id) } }
+            scope.launch(Dispatchers.IO) { shell.call("Xiaomi Recents not opened") { launcher.launchXiaomiRecents(it, id) } }
             return
         }
         if (runningOverlay?.isShown == true) { hideRunningOverlay(); return }
@@ -1115,7 +1150,7 @@ class SessionManager(
             val overlay = runningOverlay ?: RunningAppsOverlay(
                 context, display,
                 onOpen = { t -> hideRunningOverlay(); scope.launch(Dispatchers.IO) { shell.service?.let { launcher.launch(it, t.component, id) } } },
-                onClose = { t -> scope.launch(Dispatchers.IO) { shell.service?.exec("am force-stop ${t.packageName}"); log("Closed ${t.packageName}"); TaskLister.changed() }; scope.launch { delay(500); showRecentsRefresh() } },
+                onClose = { t -> scope.launch(Dispatchers.IO) { shell.call("Could not close ${t.packageName}") { it.exec("am force-stop ${t.packageName}") }?.let { log("Closed ${t.packageName}") }; TaskLister.changed() }; scope.launch { delay(500); showRecentsRefresh() } },
                 onHome = { hideRunningOverlay(); goHome() },
                 onDismiss = { hideRunningOverlay() },
             ).also { runningOverlay = it }
@@ -1145,9 +1180,11 @@ class SessionManager(
             if (top == null) { log("focus glasses: only Glasses Home on display $id; nothing to focus"); return@launch }
             // No `am task focus` on HyperOS 3: re-starting the top activity on its display resumes the
             // existing task in place and makes the glasses the top-focused display.
-            val out = service.exec("am start -W --display $id -n ${AppLauncher.shellQuote(top.component.flattenToShortString())}")
-            val focused = service.exec("dumpsys window displays | grep mTopFocusedDisplayId").trim()
-            log("focus glasses: ${top.packageName} -> ${out.lines().firstOrNull { it.startsWith("Status") || it.startsWith("Warning") || it.startsWith("Error") } ?: out.take(60)}; $focused")
+            shell.call("focus glasses") {
+                val out = it.exec("am start -W --display $id -n ${AppLauncher.shellQuote(top.component.flattenToShortString())}")
+                val focused = it.exec("dumpsys window displays | grep mTopFocusedDisplayId").trim()
+                log("focus glasses: ${top.packageName} -> ${out.lines().firstOrNull { l -> l.startsWith("Status") || l.startsWith("Warning") || l.startsWith("Error") } ?: out.take(60)}; $focused")
+            }
         }
     }
 
@@ -1192,8 +1229,8 @@ class SessionManager(
         // Gamepad buttons while locked: send them to the glasses display (the game), not the phone.
         if (locked && isGamepadKey(event) && (event.flags and KeyEvent.FLAG_FROM_SYSTEM) != 0) {
             val id = (_state.value as? State.Active)?.workDisplayId ?: return false
-            val s = shell.service ?: return false
-            scope.launch(Dispatchers.IO) { s.injectKeyAction(id, event.action, code, event.metaState, event.source, event.repeatCount) }
+            if (shell.service == null) return false
+            scope.launch(Dispatchers.IO) { shell.call("Gamepad key not sent") { it.injectKeyAction(id, event.action, code, event.metaState, event.source, event.repeatCount) } }
             return true
         }
         if (code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_UP) return false
@@ -1278,6 +1315,9 @@ class SessionManager(
      */
     private val sessionMutex = Mutex()
 
+    /** The shell service (its binder) the running session started with; a session on a dead one is restarted. */
+    @Volatile private var sessionShell: android.os.IBinder? = null
+
     private suspend fun startSession(info: GlassesDisplayMonitor.Info) = sessionMutex.withLock { startSessionLocked(info) }
 
     private suspend fun startSessionLocked(info: GlassesDisplayMonitor.Info) {
@@ -1300,6 +1340,7 @@ class SessionManager(
             log("Session start aborted: shell not ready")
             return
         }
+        sessionShell = service.asBinder()
         try {
             _state.value = State.Starting(info.displayId, "configuring display")
             val hostApps = glassesHostApps()

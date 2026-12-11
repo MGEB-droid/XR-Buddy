@@ -158,6 +158,17 @@ in 16–19 ms against 31 ms on the GPU.
    the same display with a higher `plug` count, and the session restarts on that. Should a canvas
    switch bring no display event at all, the session restarts 4 s after the glasses report the new
    canvas, when its look no longer fits.
+9. The shell service runs in its own process (`<package>:shell`). When that process dies,
+   `ShellClient` binds the service again (state `Binding`, then `Ready` with the new service), and a
+   running session restarts on it: the work display belonged to the old process, so its apps are back
+   on the phone and can be opened on the glasses again. A service that dies three times in a row
+   within 10 s of its bind is left down (state `Failed`, `RebindPolicy`); opening XR Buddy on the
+   phone or starting a session binds it again, the guided setup's check every second does not. A
+   service bound again does not start a session the user stopped (`ShellReady`). A call to a service
+   that dies under it is logged and dropped, not thrown (`ShellClient.call`). To try it:
+   `adb shell 'kill $(pidof dev.nargarnd.xrbuddy.debug:shell)'`; the log shows
+   `Shell service disconnected; binding it again`, `Shell service bound`, then
+   `Shell service ready: <restart|autostart|nothing> (before: …, session: …)`.
 
 ## Debugging over adb (debug builds)
 
