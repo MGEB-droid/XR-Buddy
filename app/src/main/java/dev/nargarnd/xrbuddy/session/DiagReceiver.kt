@@ -214,10 +214,13 @@ class DiagReceiver : BroadcastReceiver() {
                     "work display: ${work ?: "not checked"}; forced value where apps run: ${app.session.letterboxForced.value ?: "none"}")
             }
             // Settings › Glasses picture: "auto", "composed" or "mirror" sets it (live, or a session restart
-            // between the glasses display and the work display); always logs the path and the mirror's state.
+            // between the glasses display and the work display), and the "Glasses picture:" line that
+            // follows gives the result. With no argument, logs the path and the mirror's state.
             "picture" -> {
-                if (arg in PicturePath.entries.map { it.key }) app.session.setPicturePath(PicturePath.of(arg))
-                app.log.log("picture: ${app.session.pictureDiag()}")
+                if (arg in PicturePath.entries.map { it.key }) {
+                    app.log.log("picture: path=$arg")
+                    app.session.setPicturePath(PicturePath.of(arg))
+                } else app.log.log("picture: ${app.session.pictureDiag()}")
             }
             // Which glasses layer is used: "generic" treats VITURE glasses as display-only (to try the
             // generic path on them), "auto" goes back. "displays:accept|forget" answer for an unknown display.

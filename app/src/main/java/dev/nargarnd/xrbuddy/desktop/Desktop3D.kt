@@ -157,9 +157,17 @@ class Desktop3D(
     /** Sets [mirrorWanted] for the next start without touching a running desktop. */
     fun wantMirror(on: Boolean) { mirrorWanted = on }
 
+    /**
+     * Set when the phone refused the mirror: later starts of the work display skip it until the app
+     * starts again, as each refusal holds the start for up to 1 s (the shell retries a display that is
+     * new to the window manager). A choice in Settings › Glasses picture ([setMirror]) asks again.
+     */
+    @Volatile private var mirrorRefused = false
+
     /** Turns the mirror on or off now (and for later starts); returns what happened. */
     suspend fun setMirror(on: Boolean): String {
         mirrorWanted = on
+        mirrorRefused = false
         return applyMirror()
     }
 
@@ -176,8 +184,11 @@ class Desktop3D(
             withContext(Dispatchers.Main) { o.setMirror(null, size) }
             return if (mirrorWanted) "off (only the plain work display)" else "off"
         }
-        val sc = withContext(Dispatchers.IO) { runCatching { shell.service?.mirrorDisplay(id) }.getOrNull() }
-            ?: return "refused, composed picture kept (see logcat XrBuddyShell)"
+        if (mirrorRefused) return "refused before, composed picture kept (choose a glasses picture again to retry)"
+        val service = shell.service ?: return "no shell service, composed picture kept"
+        val sc = withContext(Dispatchers.IO) { runCatching { service.mirrorDisplay(id) } }
+            .getOrElse { return "failed, composed picture kept ($it)" }
+            ?: run { mirrorRefused = true; return "refused, composed picture kept (see logcat XrBuddyShell)" }
         return withContext(Dispatchers.Main) { if (o.setMirror(sc, size)) "on, display $id mirrored" else "could not attach, composed picture kept" }
     }
 

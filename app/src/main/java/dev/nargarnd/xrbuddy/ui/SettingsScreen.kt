@@ -207,14 +207,20 @@ internal fun AdvancedSettingsScreen(onBack: () -> Unit) {
             ToggleRow("Draw cursor on the glasses", settings.drawCursor, caption = "Needs a session restart") { v -> app.session.updateSettings { it.copy(drawCursor = v) } }
             Divider()
             ValueRow("Glasses picture", pictureLabel(settings.picturePath))
-            Segmented(
-                PicturePath.entries.map { it.ordinal to pictureLabel(it) },
-                selected = settings.picturePath.ordinal,
-            ) { i -> app.session.setPicturePath(PicturePath.entries[i]) }
-            Text(
-                pictureCaption(settings.picturePath),
-                color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
-            )
+            // Up to Android 16 apps run on the glasses display itself; the work display there was only
+            // tried through diag `workdisplay:on`, never tested as a setting.
+            AvailableWhen(if (android.os.Build.VERSION.SDK_INT >= 37) null else "Android 17 and later") {
+                Column {
+                    Segmented(
+                        PicturePath.entries.map { it.ordinal to pictureLabel(it) },
+                        selected = settings.picturePath.ordinal,
+                    ) { i -> app.session.setPicturePath(PicturePath.entries[i]) }
+                    Text(
+                        pictureCaption(settings.picturePath),
+                        color = Xr.TextDim, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp),
+                    )
+                }
+            }
             Divider()
             AvailableWhen(if (dev.nargarnd.xrbuddy.session.PhoneProfile.hasXiaomiRecents) null else "Xiaomi phones only") { ToggleRow("Xiaomi Recents on the glasses", settings.useXiaomiRecents, caption = "Experimental; replaces the running-apps overlay") { v -> app.session.updateSettings { it.copy(useXiaomiRecents = v) } } }
         }

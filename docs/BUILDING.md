@@ -128,7 +128,8 @@ in 16–19 ms against 31 ms on the GPU.
      window manager for a mirror of the work display (`IWindowManager.mirrorDisplay`, shell holds
      `READ_FRAME_BUFFER`); the overlay puts it on top of its view, over an opaque black backdrop, so
      the glasses compose the apps' own buffers in one pass. Where the phone refuses the mirror, the
-     composed picture stays.
+     composed picture stays, and later starts don't ask again until the app starts again (each
+     refusal holds the start for up to 1 s). Settings › Glasses picture is for Android 17 and later.
    - **Work display**: always the composed work display, two compositions.
 
    Between the work display and its mirror the switch is live; to or from apps on the glasses display
