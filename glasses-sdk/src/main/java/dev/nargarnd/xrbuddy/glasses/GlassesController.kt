@@ -111,6 +111,24 @@ class GlassesController(
     private var refusedLogged = false
 
     /**
+     * Grants this app the USB permission for a device without the system dialog (the shell
+     * service holds MANAGE_USB); returns what happened, "ok" when granted. Null or a failure: the
+     * dialog is shown as before. Set by the app.
+     */
+    @Volatile var grantPermission: ((UsbDevice) -> String?)? = null
+
+    /**
+     * True while the shell service is not ready but is expected soon (Shizuku allowed and the service
+     * binding, or the app just started): the system dialog then waits up to [SHELL_WAIT_MS] for
+     * [grantPermission]. Without the wait a cold start with the glasses plugged in always showed the
+     * dialog, as the service is bound about 400 ms after the app starts. Set by the app.
+     */
+    @Volatile var shellComing: () -> Boolean = { false }
+
+    /** Bumped by each [grantOrAsk]; an older wait for the shell stops. Worker thread only. */
+    private var permissionTry = 0
+
+    /**
      * When true, the USB control link is closed after [IDLE_RELEASE_MS] without commands and
      * reopened on demand. While released no state callbacks (buttons, wear sensor) arrive.
      * Flipping it re-arms or cancels the pending release immediately.
@@ -422,7 +440,7 @@ class GlassesController(
             pendingPermissionFor = device.deviceName
             permissionDenied = false
             _state.update { it.copy(phase = Phase.WaitingPermission, device = device) }
-            usb.requestPermission(device, permissionIntent())
+            worker.post { grantOrAsk(device, again = false) }
         }
     }
 
@@ -451,16 +469,48 @@ class GlassesController(
             connect(device)
             return
         }
-        // Granted meanwhile (the old dialog answered, its broadcast missed): open the link.
+        // Granted meanwhile (the old dialog answered, its broadcast missed, or the shell now ready):
+        // open the link. A new request shows a new dialog on top. An old one left behind does no harm:
+        // once this one is answered no request is open, and the receiver ignores a later answer to it.
+        worker.post { grantOrAsk(device, again = true) }
+    }
+
+    /**
+     * For the open permission request: grants through the shell, else shows the system dialog. While
+     * the shell is coming ([shellComing]) the dialog waits for it, up to [SHELL_WAIT_MS]; the app asks
+     * again ([askPermissionAgain]) as soon as the shell is ready, which ends the wait. On the worker:
+     * the grant is a binder call into the shell's process. Worker thread only.
+     */
+    private fun grantOrAsk(device: UsbDevice, again: Boolean) = tryGrant(device, ++permissionTry, 0L, again)
+
+    private fun tryGrant(device: UsbDevice, token: Int, waitedMs: Long, again: Boolean) {
+        if (token != permissionTry || pendingPermissionFor != device.deviceName) return
+        val granted = grantThroughShell(device)
         if (usb.hasPermission(device)) {
             pendingPermissionFor = null
             open(device)
             return
         }
-        // A new request shows a new dialog on top. An old one left behind does no harm: once this one
-        // is answered no request is open, and the receiver ignores a later answer to the old one.
-        log("connect: asking again for USB permission (the last dialog was not answered)")
+        if (granted == null && waitedMs < SHELL_WAIT_MS && shellComing()) {
+            if (waitedMs == 0L) log("connect: the shell service is starting; the USB permission dialog waits for it")
+            worker.postDelayed({ tryGrant(device, token, waitedMs + SHELL_POLL_MS, again) }, SHELL_POLL_MS)
+            return
+        }
+        if (granted == null && grantPermission != null) log("connect: USB permission through the shell: shell not ready")
+        if (again) log("connect: asking again for USB permission (the last dialog was not answered)")
         usb.requestPermission(device, permissionIntent())
+    }
+
+    /**
+     * Asks [grantPermission] for the USB permission when it is not held; logs what happened. Returns
+     * the shell's answer, null when the shell is not ready (logged by the caller) or no grant is set.
+     */
+    private fun grantThroughShell(device: UsbDevice): String? {
+        if (usb.hasPermission(device)) return "ok"
+        val grant = grantPermission ?: return null
+        val r = runCatching { grant(device) }.getOrElse { "failed: $it" } ?: return null
+        log("connect: USB permission through the shell: $r")
+        return r
     }
 
     private fun permissionIntent(): PendingIntent = PendingIntent.getBroadcast(
@@ -999,6 +1049,9 @@ class GlassesController(
 
         private const val ACTION_USB_PERMISSION = "dev.nargarnd.xrbuddy.USB_PERMISSION"
         private const val IDLE_RELEASE_MS = 15_000L
+        /** How long the USB permission dialog waits for a shell service that is coming ([shellComing]). */
+        private const val SHELL_WAIT_MS = 2_000L
+        private const val SHELL_POLL_MS = 250L
         private const val PROBE_READBACK_MS = 4_000L
         /**
          * How long the glasses need for a display-mode switch before the next command is safe and the

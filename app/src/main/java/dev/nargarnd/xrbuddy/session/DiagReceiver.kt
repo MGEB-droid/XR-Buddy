@@ -55,6 +55,17 @@ class DiagReceiver : BroadcastReceiver() {
             "report" -> app.log.log(DeviceReport.build(app))
             // Closes the phone maker's DisplayPort error tip if it has the focus.
             "vendortip" -> kotlin.concurrent.thread(name = "diag-vendortip", isDaemon = true) { app.log.log("diag vendortip: ${app.vendorTip.check()}") }
+            // The USB permission for the glasses through the shell, without the system dialog.
+            "usbgrant" -> kotlin.concurrent.thread(name = "diag-usbgrant", isDaemon = true) {
+                val d = app.glasses.viture.state.value.device ?: app.glasses.viture.findGlasses()
+                if (d == null) app.log.log("diag usbgrant: no glasses on USB")
+                else {
+                    val r = app.shell.service?.grantUsbPermission(d.deviceName, context.packageName) ?: "shell not ready"
+                    val has = context.getSystemService(android.hardware.usb.UsbManager::class.java).hasPermission(d)
+                    app.log.log("diag usbgrant: $r, permission=$has, phase=${app.glasses.viture.state.value.phase}")
+                    app.glasses.askPermissionAgain()
+                }
+            }
             "sdklog" -> arg?.toIntOrNull()?.let { lvl -> app.session.updateSettings { it.copy(sdkLogLevel = lvl) } }
             "link" -> when (arg) {
                 "ondemand" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.OnDemand) }

@@ -167,6 +167,11 @@ class CameraPeek(
                 log("Camera: could not grant CAMERA"); stop(); return
             }
         }
+        if (!usb.hasPermission(device)) shell.service?.let { s ->
+            // The shell grants the camera like the glasses, so no system dialog shows (in the glasses).
+            val r = runCatching { s.grantUsbPermission(device.deviceName, context.packageName) }.getOrElse { "failed: $it" }
+            log("Camera: USB permission through the shell: $r")
+        }
         if (usb.hasPermission(device)) open(device) else requestPermission(device)
     }
 

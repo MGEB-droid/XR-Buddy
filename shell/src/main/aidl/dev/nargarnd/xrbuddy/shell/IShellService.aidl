@@ -62,6 +62,12 @@ interface IShellService {
      */
     SurfaceControl mirrorDisplay(int displayId) = 33;
 
+    /**
+     * Grants packageName the permission for the USB device deviceName (UsbManager.grantPermission,
+     * MANAGE_USB), as the system dialog would; valid until the device is unplugged. Returns "ok" or why not.
+     */
+    String grantUsbPermission(String deviceName, String packageName) = 34;
+
     // ---- Audio routing (shell holds MODIFY_AUDIO_ROUTING) ----
 
     /**
