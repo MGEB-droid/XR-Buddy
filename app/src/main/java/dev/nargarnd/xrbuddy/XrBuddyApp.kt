@@ -60,6 +60,10 @@ class XrBuddyApp : Application() {
         appScope.launch {
             combine(vitureGlasses.usbPresent, glassesStore.accepted, glassesStore.rejected) { _, _, _ -> }.collect { displays.refresh() }
         }
+        // The display's width keeps a stale mode read back from the glasses from being trusted.
+        vitureGlasses.displayShown = {
+            displays.display.value?.takeIf { it.viture }?.let { GlassesController.Shown(it.width, it.refreshRate) }
+        }
         glasses = GlassesSelector(vitureGlasses, displays, glassesStore, appScope, log::log)
         session = SessionManager(this, shell, displays, glasses, vitureGlasses, sibling, log::log).also { it.start() }
         sbs = dev.nargarnd.xrbuddy.media.SbsSession(this)

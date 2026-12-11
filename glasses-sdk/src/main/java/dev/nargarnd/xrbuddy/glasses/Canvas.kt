@@ -16,6 +16,12 @@ enum class Canvas(val label: String, private val code60: Int, private val code12
     /** The display-mode code to request; 120 Hz only where the firmware offers it. */
     fun code(prefer120Hz: Boolean): Int = if (prefer120Hz) code120 ?: code60 else code60
 
+    /**
+     * Another code of this canvas than [code] (the other refresh rate, else the 1080-line variant):
+     * sent first when the glasses believe they are in [code] already and so ignore it.
+     */
+    fun sibling(code: Int): Int? = listOfNotNull(code60, code120, fallback).firstOrNull { it != code }
+
     companion object {
         /** The canvas a display-mode code belongs to, or null for codes outside the three families. */
         fun of(code: Int): Canvas? = when {

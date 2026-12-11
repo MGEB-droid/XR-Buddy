@@ -203,7 +203,7 @@ class ShellClient(
 
     companion object {
         const val PERMISSION_REQUEST_CODE = 0x5A1
-        const val SERVICE_VERSION = 5
+        const val SERVICE_VERSION = 6
         /**
          * From the service's death to the new bind. The bind must only come after the disconnect
          * callback has returned (see onServiceDisconnected); the rest is a margin, not a measured need.
