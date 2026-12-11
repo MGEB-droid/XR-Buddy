@@ -12,7 +12,7 @@ import android.os.Build
  */
 object PhoneProfile {
 
-    enum class Family(val label: String) { Xiaomi("Xiaomi / HyperOS"), Samsung("Samsung"), Pixel("Google Pixel"), Other("Android") }
+    enum class Family(val label: String) { Xiaomi("Xiaomi / HyperOS"), Samsung("Samsung"), Pixel("Google Pixel"), Honor("Honor / MagicOS"), Other("Android") }
 
     val family: Family by lazy {
         val maker = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
@@ -20,9 +20,17 @@ object PhoneProfile {
             listOf("xiaomi", "redmi", "poco").any { it in maker } -> Family.Xiaomi
             "samsung" in maker -> Family.Samsung
             "google" in maker -> Family.Pixel
+            "honor" in maker -> Family.Honor
             else -> Family.Other
         }
     }
+
+    /**
+     * Makers whose OS stops apps that aren't allowed to start by themselves: Xiaomi (Autostart) and
+     * Honor (MagicOS "App launch", which also freezes a background app about 2 s after it leaves the
+     * screen unless it is set to "Manage manually" with all three switches on).
+     */
+    val hasAutostartGate get() = family == Family.Xiaomi || family == Family.Honor
 
     /** Xiaomi's launcher, which also hosts its Recents screen. */
     const val XIAOMI_LAUNCHER = "com.mi.android.globallauncher"
@@ -33,6 +41,12 @@ object PhoneProfile {
      * An app can only open the top of Accessibility settings (#6), so the user is told this one step.
      */
     val accessibilityAppsSection: String get() = if (family == Family.Samsung) "Installed apps" else "Downloaded apps"
+
+    /**
+     * The phone maker shows a DisplayPort "connection error" tip on plug-in that takes the focus
+     * ([VendorTip]): Honor's "Easy Projection" dialog. Elsewhere nothing looks for it.
+     */
+    val hasProjectionTip get() = family == Family.Honor
 
     /** Xiaomi's Recents screen can be opened on the glasses (an opt-in experiment). */
     val hasXiaomiRecents get() = family == Family.Xiaomi

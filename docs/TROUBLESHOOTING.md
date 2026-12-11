@@ -76,7 +76,8 @@ To go back to an SDK-free build, delete both copied paths and `glasses-sdk/.cxx`
   switches VITURE glasses through their USB control link, and the link can't open now. The message
   says why:
   - "Allow USB access to the glasses": the USB permission dialog was not answered, or the answer
-    was no. Tap Connect in the Glasses panel and allow it.
+    was no. Tap Connect in the Glasses panel and allow it. While Shizuku runs, XR Buddy grants the
+    permission itself and no dialog shows; the dialog is the fallback when the shell is not ready.
   - "Plug the glasses in again": the phone sees the glasses' display but not their USB control.
   - "Stop the session in the other XR Buddy build, which has the glasses": the other build (release
     or debug) holds them.

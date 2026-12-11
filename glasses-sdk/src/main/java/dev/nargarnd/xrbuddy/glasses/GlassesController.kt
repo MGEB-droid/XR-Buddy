@@ -111,6 +111,24 @@ class GlassesController(
     private var refusedLogged = false
 
     /**
+     * Grants this app the USB permission for a device without the system dialog (the shell
+     * service holds MANAGE_USB); returns what happened, "ok" when granted. Null or a failure: the
+     * dialog is shown as before. Set by the app.
+     */
+    @Volatile var grantPermission: ((UsbDevice) -> String?)? = null
+
+    /**
+     * True while the shell service is not ready but is expected soon (Shizuku allowed and the service
+     * binding, or the app just started): the system dialog then waits up to [SHELL_WAIT_MS] for
+     * [grantPermission]. Without the wait a cold start with the glasses plugged in always showed the
+     * dialog, as the service is bound about 400 ms after the app starts. Set by the app.
+     */
+    @Volatile var shellComing: () -> Boolean = { false }
+
+    /** Bumped by each [grantOrAsk]; an older wait for the shell stops. Worker thread only. */
+    private var permissionTry = 0
+
+    /**
      * When true, the USB control link is closed after [IDLE_RELEASE_MS] without commands and
      * reopened on demand. While released no state callbacks (buttons, wear sensor) arrive.
      * Flipping it re-arms or cancels the pending release immediately.
@@ -150,6 +168,66 @@ class GlassesController(
     private class Asked(val canvas: Canvas, val until: Long)
     @Volatile private var asked: Asked? = null
     private val canvasAsked: Canvas? get() = asked?.canvas
+
+    /** Width and refresh rate of the display the glasses show up as on the phone. */
+    data class Shown(val width: Int, val hz: Float) {
+        override fun toString() = "${width} wide @${"%.0f".format(hz)} Hz"
+    }
+
+    /**
+     * The display the glasses show up as on the phone, or null when unknown. The cross-check for the
+     * mode read back: seen on the Beast (fw 20.0.01.025), the read-back stuck at 1920x1200 @120 Hz while
+     * the display was 3840 wide, or 1920 wide at 60 Hz. Trusting it re-sent the mode at every session
+     * start, each re-plug started the session again, and the queue of commands held the worker for
+     * up to a minute; or it left the glasses at 60 Hz for good.
+     */
+    @Volatile var displayShown: () -> Shown? = { null }
+
+    /**
+     * Whether the read-back is checked against [displayShown]: only on the model where the stale
+     * read-back was seen (the Beast). It offers one display mode at a time, so the phone always shows
+     * the mode the glasses are in; a model that offers several (60 Hz for a 120 Hz code) would fail
+     * the check with a true read-back, and every link opened would re-plug the display twice.
+     */
+    @Volatile private var checkReadBack = false
+
+    /** [displayShown] where the read-back is checked ([checkReadBack]), else null: no check. */
+    private fun shownForCheck(): Shown? = if (checkReadBack) displayShown() else null
+
+    /**
+     * The display mode, from the glasses but checked against the phone's display ([trustedMode]).
+     * Worker thread only.
+     */
+    private fun readDisplayMode(read: Int = link.nativeGetDisplayMode(), shown: Shown? = shownForCheck()): Int {
+        if (trustedMode(read, preferredDisplayMode, shown) == read) return read
+        if (read != lastImplausibleRead) {
+            log("glasses report ${Viture.nativeDisplayModeName(read)} on a display $shown; " +
+                "taking ${Viture.nativeDisplayModeName(preferredDisplayMode)}")
+        }
+        lastImplausibleRead = read
+        return preferredDisplayMode
+    }
+    private var lastImplausibleRead = 0
+
+    /**
+     * Sends [mode]; when [stale] (the glasses report [mode] while the display shows something else),
+     * sends another code of the same canvas first: the Beast ignores a mode it believes it is in
+     * (seen: 0x36 sent on a display 3840 wide changed nothing for 40 s; 0x34 re-plugged in 1.3 s).
+     * Once per link opened: seen on the Beast, after such a stall even the detour left them at 60 Hz
+     * until they were plugged in again, and every try re-plugs the display (and restarts the session).
+     * Worker thread only.
+     */
+    private fun sendDisplayModeAcross(mode: Int, stale: Boolean): Int {
+        val other = Canvas.of(mode)?.sibling(mode)
+        if (stale && other != null && !nudged) {
+            nudged = true
+            log("glasses report ${Viture.nativeDisplayModeName(mode)} already but the display is ${displayShown()}; " +
+                "sending ${Viture.nativeDisplayModeName(other)} first")
+            sendDisplayMode(other)
+        }
+        return sendDisplayMode(mode)
+    }
+    private var nudged = false
 
     /** Uptime of the last display-mode command. Worker thread only. */
     private var modeSentAt = 0L
@@ -236,6 +314,15 @@ class GlassesController(
     private fun scheduleIdleRelease() {
         worker.removeCallbacks(idleRelease)
         if (releaseWhenIdle) worker.postDelayed(idleRelease, IDLE_RELEASE_MS)
+    }
+
+    /**
+     * Drops the queued actions (the link will not open for them) and the canvas asked for: its
+     * command was among them, and [currentCanvas] must not give it until [CANVAS_ASKED_MS] runs out.
+     */
+    private fun dropPending() {
+        synchronized(pendingActions) { pendingActions.clear() }
+        asked = null
     }
 
     private fun drainPending() {
@@ -340,7 +427,7 @@ class GlassesController(
         if (!linkAllowed()) {
             if (!refusedLogged) log("connect: the glasses are in use by another XR Buddy build; not opening the link")
             refusedLogged = true
-            synchronized(pendingActions) { pendingActions.clear() }
+            dropPending()
             return
         }
         refusedLogged = false
@@ -353,7 +440,7 @@ class GlassesController(
             pendingPermissionFor = device.deviceName
             permissionDenied = false
             _state.update { it.copy(phase = Phase.WaitingPermission, device = device) }
-            usb.requestPermission(device, permissionIntent())
+            worker.post { grantOrAsk(device, again = false) }
         }
     }
 
@@ -382,16 +469,48 @@ class GlassesController(
             connect(device)
             return
         }
-        // Granted meanwhile (the old dialog answered, its broadcast missed): open the link.
+        // Granted meanwhile (the old dialog answered, its broadcast missed, or the shell now ready):
+        // open the link. A new request shows a new dialog on top. An old one left behind does no harm:
+        // once this one is answered no request is open, and the receiver ignores a later answer to it.
+        worker.post { grantOrAsk(device, again = true) }
+    }
+
+    /**
+     * For the open permission request: grants through the shell, else shows the system dialog. While
+     * the shell is coming ([shellComing]) the dialog waits for it, up to [SHELL_WAIT_MS]; the app asks
+     * again ([askPermissionAgain]) as soon as the shell is ready, which ends the wait. On the worker:
+     * the grant is a binder call into the shell's process. Worker thread only.
+     */
+    private fun grantOrAsk(device: UsbDevice, again: Boolean) = tryGrant(device, ++permissionTry, 0L, again)
+
+    private fun tryGrant(device: UsbDevice, token: Int, waitedMs: Long, again: Boolean) {
+        if (token != permissionTry || pendingPermissionFor != device.deviceName) return
+        val granted = grantThroughShell(device)
         if (usb.hasPermission(device)) {
             pendingPermissionFor = null
             open(device)
             return
         }
-        // A new request shows a new dialog on top. An old one left behind does no harm: once this one
-        // is answered no request is open, and the receiver ignores a later answer to the old one.
-        log("connect: asking again for USB permission (the last dialog was not answered)")
+        if (granted == null && waitedMs < SHELL_WAIT_MS && shellComing()) {
+            if (waitedMs == 0L) log("connect: the shell service is starting; the USB permission dialog waits for it")
+            worker.postDelayed({ tryGrant(device, token, waitedMs + SHELL_POLL_MS, again) }, SHELL_POLL_MS)
+            return
+        }
+        if (granted == null && grantPermission != null) log("connect: USB permission through the shell: shell not ready")
+        if (again) log("connect: asking again for USB permission (the last dialog was not answered)")
         usb.requestPermission(device, permissionIntent())
+    }
+
+    /**
+     * Asks [grantPermission] for the USB permission when it is not held; logs what happened. Returns
+     * the shell's answer, null when the shell is not ready (logged by the caller) or no grant is set.
+     */
+    private fun grantThroughShell(device: UsbDevice): String? {
+        if (usb.hasPermission(device)) return "ok"
+        val grant = grantPermission ?: return null
+        val r = runCatching { grant(device) }.getOrElse { "failed: $it" } ?: return null
+        log("connect: USB permission through the shell: $r")
+        return r
     }
 
     private fun permissionIntent(): PendingIntent = PendingIntent.getBroadcast(
@@ -409,7 +528,7 @@ class GlassesController(
             // asked, and its hand-over (closeIfRefusedAndWait) runs on this thread too.
             if (!linkAllowed()) {
                 log("connect: the glasses are in use by another XR Buddy build; not opening the link")
-                synchronized(pendingActions) { pendingActions.clear() }
+                dropPending()
                 _state.update { it.copy(phase = Phase.Disconnected) }
                 return@post
             }
@@ -417,7 +536,9 @@ class GlassesController(
                 connection?.close()
                 val conn = usb.openDevice(device) ?: throw IllegalStateException("openDevice returned null")
                 connection = conn
+                nudged = false
                 val pid = device.productId
+                checkReadBack = VitureModel.of(pid)?.name == "Beast"
                 link = chooseLink(pid)
                 link.stateListener = ::onDeviceState
                 link.open(device, conn)
@@ -473,7 +594,7 @@ class GlassesController(
             try {
                 if (_state.value.phase != Phase.Disconnected && !linkAllowed()) {
                     pendingPermissionFor = null
-                    synchronized(pendingActions) { pendingActions.clear() }
+                    dropPending()
                     teardownLocked()
                     _state.value = State()
                     closed = true
@@ -538,7 +659,7 @@ class GlassesController(
             displayDistance = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayDistance() else -1,
             sideMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetSideMode() else -1,
             wearStatus = link.getWearStatus(),
-            displayMode = if (nativeMode == Viture.MODE_NATIVE) link.nativeGetDisplayMode() else link.getDisplayModeSafe(),
+            displayMode = if (nativeMode == Viture.MODE_NATIVE) readDisplayMode() else link.getDisplayModeSafe(),
         )
     }
 
@@ -557,8 +678,10 @@ class GlassesController(
             // Several calls can queue up behind a switch (a film opened and closed again at once):
             // only the newest counts, and none is needed when the glasses are already there.
             if (canvasAsked != canvas) { log("Glasses canvas -> ${canvas.label} skipped: ${canvasAsked?.label} was asked for since"); return@runWhenConnected }
+            // The raw read-back: the plausibility check in [readDisplayMode] leans on the mode last sent,
+            // and that is not where a new canvas stands; a code that does not fit the display is sent.
             val now = link.nativeGetDisplayMode()
-            if (Canvas.of(now) == canvas) {
+            if (Canvas.of(now) == canvas && fitsDisplay(now, shownForCheck())) {
                 log("Glasses canvas -> ${canvas.label}: already there")
                 // They may have got there on their own (their buttons, a command taken late): this is
                 // now the mode to keep, as if it had been sent, or the next session start reverts it.
@@ -577,7 +700,7 @@ class GlassesController(
                 report("native_set_dof", link.nativeSetDof(Viture.DOF_3))
             }
             var mode = canvas.code(prefer120Hz)
-            var r = sendDisplayMode(mode)
+            var r = sendDisplayModeAcross(mode, stale = now == mode)
             val fallback = canvas.fallback
             if (r != Viture.SUCCESS && fallback != null) {
                 mode = fallback
@@ -625,14 +748,19 @@ class GlassesController(
         // A session start often follows a mode change (the re-plug restarts it): the mode read back
         // is only true once that switch has settled, and sending the mode again before would be lost.
         awaitModeSettled()
-        val currentMode = link.nativeGetDisplayMode()
+        val read = link.nativeGetDisplayMode()
+        val shown = shownForCheck()
+        val currentMode = readDisplayMode(read, shown)
+        val stale = isStale(currentMode, preferredDisplayMode, shown)
         if (probing) {
             log("standard mode: display-mode probe in progress, leaving ${Viture.nativeDisplayModeName(currentMode)} alone")
-        } else if (currentMode != preferredDisplayMode) {
-            var r = sendDisplayMode(preferredDisplayMode)
+        } else if (currentMode != preferredDisplayMode || (stale && !nudged)) {
+            var r = sendDisplayModeAcross(preferredDisplayMode, stale)
             if (r != Viture.SUCCESS) { Thread.sleep(1500); modeSentAt = 0L; r = sendDisplayMode(preferredDisplayMode) }
             report("native_set_display_mode(0x${preferredDisplayMode.toString(16)}) from 0x${currentMode.toString(16)}", r)
             log("standard mode: display mode 0x${currentMode.toString(16)} -> 0x${preferredDisplayMode.toString(16)}: ${Viture.describe(r)}")
+        } else if (stale) {
+            log("standard mode: the glasses stay at ${displayShown()} instead of ${Viture.nativeDisplayModeName(preferredDisplayMode)}; plugging them in again may help")
         }
         if (link.nativeGetDof() != dof) report("native_set_dof", link.nativeSetDof(dof))
         report("native_recenter", link.nativeRecenter())
@@ -891,16 +1019,52 @@ class GlassesController(
     }
 
     companion object {
+        /**
+         * False only when [code] is a known mode and [shown] (the phone's display) cannot be showing it:
+         * another width, or a refresh rate more than 10 Hz off. An unknown width or rate counts as fitting.
+         */
+        fun fitsDisplay(code: Int, shown: Shown?): Boolean {
+            if (shown == null) return true
+            val w = Viture.nativeDisplayWidth(code)
+            val hz = Viture.nativeDisplayRefresh(code)
+            val widthFits = shown.width <= 0 || w < 0 || w == shown.width
+            val rateFits = shown.hz <= 0f || hz < 0 || kotlin.math.abs(shown.hz - hz) < 10f
+            return widthFits && rateFits
+        }
+
+        /**
+         * The mode that counts when the glasses read back [read], [preferred] is the mode last sent and
+         * the phone shows [shown]: [read], unless it does not fit the display while [preferred] does.
+         * When neither fits, [read] stays (and [isStale] decides whether to send the mode again).
+         */
+        fun trustedMode(read: Int, preferred: Int, shown: Shown?): Int =
+            if (shown == null || fitsDisplay(read, shown) || !fitsDisplay(preferred, shown)) read else preferred
+
+        /**
+         * The glasses report [preferred] (or it was taken as true by [trustedMode]) while the display
+         * shows something else: they believe they are there, and ignore the mode sent again.
+         */
+        fun isStale(current: Int, preferred: Int, shown: Shown?): Boolean =
+            current == preferred && !fitsDisplay(current, shown)
+
         private const val ACTION_USB_PERMISSION = "dev.nargarnd.xrbuddy.USB_PERMISSION"
         private const val IDLE_RELEASE_MS = 15_000L
+        /** How long the USB permission dialog waits for a shell service that is coming ([shellComing]). */
+        private const val SHELL_WAIT_MS = 2_000L
+        private const val SHELL_POLL_MS = 250L
         private const val PROBE_READBACK_MS = 4_000L
         /**
          * How long the glasses need for a display-mode switch before the next command is safe and the
          * mode read back is true (the display-mode callback arrives 2.6-2.8 s after the command).
          */
         private const val MODE_SETTLE_MS = 3_000L
-        /** How long a canvas asked for with [setCanvas] is trusted while its command has not gone out. */
-        private const val CANVAS_ASKED_MS = 10_000L
+        /**
+         * How long a canvas asked for with [setCanvas] is trusted while its command has not gone out.
+         * Long enough for a queue of switches (each waits out the one before): when it ran out first,
+         * a 3D desktop turned off while its SBS switch was still queued saw Standard, did not switch
+         * back, and the queued switch left the glasses in SBS.
+         */
+        private const val CANVAS_ASKED_MS = 60_000L
         /** Gap between commands of a batch. */
         private const val PACE_MS = 150L
         /** A head-tracking switch takes a moment on the glasses before other values are safe to send. */

@@ -274,12 +274,31 @@ class ShellService : IShellService.Stub {
         displayControlClass().getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
             .invoke(null, id) as IBinder
 
-    /** The phone panel's physical id; it does not change while the system runs. */
-    private var internalDisplayId: Long? = null
+    /**
+     * The phone panel's physical id. A foldable (Honor Magic V3) has two internal panels and shows
+     * Android's default display on the one in use, which changes on fold: so the panel is looked up
+     * on every call, as the one behind display 0, and only falls back to the first Internal
+     * SurfaceFlinger display (one-panel phones, or when the lookup fails).
+     */
+    private fun internalPhysicalDisplayId(): Long =
+        activePanelPhysicalId() ?: fallbackInternalId ?: findInternalPhysicalDisplayId().also { fallbackInternalId = it }
+
+    private var fallbackInternalId: Long? = null
+
+    /** The panel that was powered off, so power-on reaches the same one even after a fold. */
+    @Volatile private var poweredOffPanel: Long? = null
+
+    /** Physical id of the panel behind logical display 0, through DisplayManagerGlobal; null if it can't tell. */
+    private fun activePanelPhysicalId(): Long? = runCatching {
+        val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
+        val dmg = dmgClass.getMethod("getInstance").invoke(null)
+        val info = HiddenApiBypass.invoke(dmgClass, dmg, "getDisplayInfo", 0) ?: return null
+        val address = info.javaClass.getField("address").get(info) ?: return null
+        if (address.javaClass.simpleName != "Physical") return null
+        HiddenApiBypass.invoke(address.javaClass, address, "getPhysicalDisplayId") as Long
+    }.onFailure { Log.w(TAG, "active panel lookup failed, using the first internal display", it) }.getOrNull()
 
     /** Internal panel = the SurfaceFlinger display whose connectionType is Internal. */
-    private fun internalPhysicalDisplayId(): Long = internalDisplayId ?: findInternalPhysicalDisplayId().also { internalDisplayId = it }
-
     private fun findInternalPhysicalDisplayId(): Long {
         val dump = exec("dumpsys SurfaceFlinger --displays")
         val re = Regex("""Display (\d+)[\s\S]*?connectionType=(\w+)""")
@@ -290,10 +309,12 @@ class ShellService : IShellService.Stub {
 
     override fun setInternalDisplayPower(on: Boolean): Boolean {
         return try {
-            val token = physicalDisplayToken(internalPhysicalDisplayId())
+            val id = if (on) poweredOffPanel ?: internalPhysicalDisplayId() else internalPhysicalDisplayId()
+            val token = physicalDisplayToken(id)
             val mode = if (on) POWER_MODE_NORMAL else POWER_MODE_OFF
             HiddenApiBypass.invoke(SurfaceControl::class.java, null, "setDisplayPowerMode", token, mode)
-            Log.i(TAG, "setDisplayPowerMode($mode) ok")
+            poweredOffPanel = if (on) null else id
+            Log.i(TAG, "setDisplayPowerMode($mode) ok on panel $id")
             true
         } catch (t: Throwable) {
             Log.e(TAG, "setInternalDisplayPower failed", t)
@@ -360,6 +381,69 @@ class ShellService : IShellService.Stub {
         }
     }
 
+    // The work display's windows, cloned, for the overlay to show on the glasses without composing
+    // the virtual display first. Sent back with PARCELABLE_WRITE_RETURN_VALUE, which releases this
+    // side's reference; the app's holds the layer.
+    // The window manager is asked through its binder: WindowManagerGlobal's getter throws on its first
+    // call in a process that is not an app on Android 17 (ApplicationSharedMemory not initialized).
+    // A virtual display created a moment ago may not be known to the window manager yet, so a refusal
+    // is retried for up to MIRROR_WAIT_MS.
+    override fun mirrorDisplay(displayId: Int): SurfaceControl? = try {
+        val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, "window")
+        val wm = Class.forName("android.view.IWindowManager\$Stub").getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)!!
+        val mirror = wm.javaClass.getMethod("mirrorDisplay", Int::class.javaPrimitiveType, SurfaceControl::class.java)
+        val deadline = android.os.SystemClock.uptimeMillis() + MIRROR_WAIT_MS
+        var tries = 0
+        var result: SurfaceControl? = null
+        while (result == null) {
+            tries++
+            val out = SurfaceControl::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+            if (mirror.invoke(wm, displayId, out) as Boolean && out.isValid) result = out
+            else if (android.os.SystemClock.uptimeMillis() >= deadline) break
+            else Thread.sleep(MIRROR_RETRY_MS)
+        }
+        if (result != null) Log.i(TAG, "mirror of display $displayId" + if (tries > 1) " (try $tries)" else "")
+        else Log.w(TAG, "mirrorDisplay($displayId) refused ($tries tries)")
+        result
+    } catch (t: Throwable) {
+        Log.e(TAG, "mirrorDisplay failed", t)
+        null
+    }
+
+    override fun grantUsbPermission(deviceName: String, packageName: String): String = try {
+        val base = context ?: error("Shizuku gave no Context")
+        val usb = base.getSystemService(android.hardware.usb.UsbManager::class.java)
+        // Shizuku runs this process as a system thread, where UsbDevice refuses (checkArgument, Android 17)
+        // the system's serial reader proxy when it is unparcelled; read the list as an app would.
+        val device = asAppThread { usb.deviceList[deviceName] } ?: error("no USB device $deviceName")
+        android.hardware.usb.UsbManager::class.java
+            .getMethod("grantPermission", android.hardware.usb.UsbDevice::class.java, String::class.java)
+            .invoke(usb, device, packageName)
+        Log.i(TAG, "USB permission for $deviceName granted to $packageName")
+        "ok"
+    } catch (t: Throwable) {
+        val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+        Log.w(TAG, "grantUsbPermission($deviceName, $packageName) failed", cause)
+        "failed: ${cause.javaClass.simpleName}: ${cause.message}"
+    }
+
+    /**
+     * Runs [block] with ActivityThread.isSystem() false; one at a time, the flag restored after.
+     * `mSystemThread` belongs to the whole process, not to this thread: while [block] runs, every other
+     * binder thread of this service (a createVirtualDisplay, an exec) also sees isSystem() false.
+     * [SYSTEM_FLAG_LOCK] only keeps two of these blocks apart, so keep [block] short (a few ms).
+     * A later Android may drop the private field: the caller's catch then answers
+     * `failed: NoSuchFieldException`, and the app falls back to the system dialog.
+     */
+    private fun <T> asAppThread(block: () -> T): T = synchronized(SYSTEM_FLAG_LOCK) {
+        val cls = Class.forName("android.app.ActivityThread")
+        val thread = cls.getMethod("currentActivityThread").invoke(null) ?: return block()
+        val flag = cls.getDeclaredField("mSystemThread").apply { isAccessible = true }
+        val was = flag.getBoolean(thread)
+        flag.setBoolean(thread, false)
+        try { block() } finally { flag.setBoolean(thread, was) }
+    }
+
     override fun releaseVirtualDisplay(displayId: Int) {
         synchronized(virtualDisplays) { virtualDisplays.remove(displayId) }?.release()
     }
@@ -414,6 +498,9 @@ class ShellService : IShellService.Stub {
 
     companion object {
         private const val TAG = "XrBuddyShell"
+        private const val MIRROR_WAIT_MS = 1000L
+        private const val MIRROR_RETRY_MS = 50L
+        private val SYSTEM_FLAG_LOCK = Any()
         private const val EXEC_TIMEOUT_S = 30L
         private const val POWER_MODE_OFF = 0
         private const val POWER_MODE_NORMAL = 2

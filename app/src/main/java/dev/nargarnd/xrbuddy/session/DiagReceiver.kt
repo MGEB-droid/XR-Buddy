@@ -53,6 +53,19 @@ class DiagReceiver : BroadcastReceiver() {
                 app.log.log(UsbInventory.endpoints(context, a[0].toInt(16), a.getOrNull(1)?.toInt(16) ?: 0))
             }
             "report" -> app.log.log(DeviceReport.build(app))
+            // Closes the phone maker's DisplayPort error tip if it has the focus.
+            "vendortip" -> kotlin.concurrent.thread(name = "diag-vendortip", isDaemon = true) { app.log.log("diag vendortip: ${app.vendorTip.check()}") }
+            // The USB permission for the glasses through the shell, without the system dialog.
+            "usbgrant" -> kotlin.concurrent.thread(name = "diag-usbgrant", isDaemon = true) {
+                val d = app.glasses.viture.state.value.device ?: app.glasses.viture.findGlasses()
+                if (d == null) app.log.log("diag usbgrant: no glasses on USB")
+                else {
+                    val r = app.shell.service?.grantUsbPermission(d.deviceName, context.packageName) ?: "shell not ready"
+                    val has = context.getSystemService(android.hardware.usb.UsbManager::class.java).hasPermission(d)
+                    app.log.log("diag usbgrant: $r, permission=$has, phase=${app.glasses.viture.state.value.phase}")
+                    app.glasses.askPermissionAgain()
+                }
+            }
             "sdklog" -> arg?.toIntOrNull()?.let { lvl -> app.session.updateSettings { it.copy(sdkLogLevel = lvl) } }
             "link" -> when (arg) {
                 "ondemand" -> app.session.updateSettings { it.copy(linkPolicy = SessionManager.LinkPolicy.OnDemand) }
@@ -212,6 +225,15 @@ class DiagReceiver : BroadcastReceiver() {
                 val (physical, work) = app.session.letterboxChecks
                 app.log.log("Letterbox setting: ${app.session.settings.value.display.ignoreOrientation}; glasses display: ${physical ?: "not checked"}; " +
                     "work display: ${work ?: "not checked"}; forced value where apps run: ${app.session.letterboxForced.value ?: "none"}")
+            }
+            // Settings › Glasses picture: "auto", "composed" or "mirror" sets it (live, or a session restart
+            // between the glasses display and the work display), and the "Glasses picture:" line that
+            // follows gives the result. With no argument, logs the path and the mirror's state.
+            "picture" -> {
+                if (arg in PicturePath.entries.map { it.key }) {
+                    app.log.log("picture: path=$arg")
+                    app.session.setPicturePath(PicturePath.of(arg))
+                } else app.log.log("picture: ${app.session.pictureDiag()}")
             }
             // Which glasses layer is used: "generic" treats VITURE glasses as display-only (to try the
             // generic path on them), "auto" goes back. "displays:accept|forget" answer for an unknown display.

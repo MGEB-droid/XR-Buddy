@@ -26,6 +26,8 @@ class XrBuddyApp : Application() {
     lateinit var glassesStore: GlassesDisplayStore
     private val appScope = kotlinx.coroutines.MainScope()
     lateinit var displays: GlassesDisplayMonitor
+    /** Closes the phone maker's DisplayPort error tip on plug-in. */
+    lateinit var vendorTip: dev.nargarnd.xrbuddy.session.VendorTip
     lateinit var session: SessionManager
     lateinit var presets: dev.nargarnd.xrbuddy.ui.PresetStore
     lateinit var sbs: dev.nargarnd.xrbuddy.media.SbsSession
@@ -50,11 +52,31 @@ class XrBuddyApp : Application() {
         thread(name = "sibling-ask", isDaemon = true) { sibling.state() }
         val vitureGlasses = GlassesController(this, log::log)
         vitureGlasses.linkAllowed = { (::session.isInitialized && session.holdsGlasses) || !sibling.mayHoldGlasses() }
+        // The shell grants the USB permission, so no system dialog can hide behind the trackpad.
+        vitureGlasses.grantPermission = { d -> shell.call("USB permission through the shell") { it.grantUsbPermission(d.deviceName, packageName) } }
+        vitureGlasses.shellComing = {
+            when (shell.state.value) {
+                is ShellClient.State.Binding -> true
+                // At the app's start Shizuku's binder comes a moment after the glasses are seen.
+                is ShellClient.State.Unavailable -> android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime() < 3_000
+                else -> false
+            }
+        }
         vitureGlasses.attach()
+        vendorTip = dev.nargarnd.xrbuddy.session.VendorTip(shell, appScope, log::log)
+        appScope.launch { vitureGlasses.usbPresent.collect { if (it) vendorTip.watch() } }
+        // A dialog asked for before the shell was ready: grant through the shell once it is.
+        appScope.launch {
+            shell.state.collect { if (it is ShellClient.State.Ready && vitureGlasses.permissionPending) vitureGlasses.askPermissionAgain() }
+        }
         displays = GlassesDisplayMonitor(this, glassesStore, { vitureGlasses.usbPresent.value }, log::log).also { it.start() }
         // Which display is the glasses depends on VITURE being on USB and on the user's answers.
         appScope.launch {
             combine(vitureGlasses.usbPresent, glassesStore.accepted, glassesStore.rejected) { _, _, _ -> }.collect { displays.refresh() }
+        }
+        // The display's width keeps a stale mode read back from the glasses from being trusted.
+        vitureGlasses.displayShown = {
+            displays.display.value?.takeIf { it.viture }?.let { GlassesController.Shown(it.width, it.refreshRate) }
         }
         glasses = GlassesSelector(vitureGlasses, displays, glassesStore, appScope, log::log)
         session = SessionManager(this, shell, displays, glasses, vitureGlasses, sibling, log::log).also { it.start() }
